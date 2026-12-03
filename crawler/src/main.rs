@@ -459,14 +459,14 @@ struct Cli {
     /// cadence even when `--interval` is short.
     #[arg(long, default_value_t = 3600)]
     hub_interval: u64,
-    /// Run the self-scaling re-verification sweep once and exit, instead of the
+    /// Run the daily re-verification sweep once and exit, instead of the
     /// ordinary discovery/description crawl.
     ///
-    /// A SEPARATE pass from the hourly `--interval` loop, meant to be invoked on
-    /// its own (roughly daily) schedule: it walks the LIVE index (`atlasctl show
-    /// --json`), not the pending queue, re-fetching whatever a local backoff
-    /// schedule says is due and correcting or flagging drift. See
-    /// `run_recheck_pass`.
+    /// A SEPARATE pass from the hourly `--interval` loop, invoked once a day by
+    /// `atlas-recheck.timer`: it walks the LIVE index (`atlasctl show --json`),
+    /// not the pending queue, re-renders each crawler-described site, and calls
+    /// the model only for a site whose content changed since the last pass,
+    /// correcting or flagging it. See `run_recheck_pass`.
     #[arg(long)]
     recheck: bool,
     /// Discard the stored decision about a locator and queue it for a fresh
@@ -504,13 +504,14 @@ struct Cli {
     /// cannot happen, and this warns and asks for the `app:` spelling directly.
     #[arg(long = "forget", value_name = "LOCATOR", conflicts_with = "recheck")]
     forget: Vec<String>,
-    /// File tracking the re-verification sweep's per-subject backoff schedule
-    /// (default: <key_dir>/crawler-recheck.txt).
+    /// File tracking the re-verification sweep's per-subject schedule and last
+    /// content fingerprint (default: <key_dir>/crawler-recheck.txt).
     ///
-    /// Crawler-local bookkeeping, NEVER published to the signed contract: the
-    /// interval-doubling schedule is a scheduling optimization, not something a
-    /// visitor needs to see, and every write to a signed entry costs a version
-    /// bump and network propagation.
+    /// Crawler-local bookkeeping, NEVER published to the signed contract: it is
+    /// what tells an unchanged site from a changed one, not something a visitor
+    /// needs to see, and every write to a signed entry costs a version bump and
+    /// network propagation. Deleting it costs no tokens: every site is simply
+    /// baselined again on the next pass.
     #[arg(long)]
     recheck_state: Option<PathBuf>,
     /// Safety valve on one `--recheck` pass: bounds LLM/network spend from a
@@ -835,9 +836,9 @@ impl Assessment {
         // entry and `atlasctl show`, and nothing else reads it today. Do NOT read
         // the two obvious consumers into that. The UI is deliberately blind to it
         // (`ui/src/main.rs` holds it constant in its fixtures precisely so a
-        // filter that started depending on it would be noticed), and recheck
-        // tiering cannot see it at all, because `RecheckTier::of` takes only the
-        // locator and `LiveEntry` carries no volatility field. Revisiting feeds more often is a REASONABLE thing to build on
+        // filter that started depending on it would be noticed), and the recheck
+        // sweep cannot see it at all: every entry is checked on the same daily
+        // cadence and `LiveEntry` carries no volatility field. Revisiting feeds more often is a REASONABLE thing to build on
         // this signal and is not built; see #66. The classifier's own accuracy on
         // this field is #65 (identity diluted by a volatile body).
         //
@@ -2905,7 +2906,7 @@ fn main() -> Result<()> {
     // further below: this branch returns immediately, so the two never
     // coexist, and building it here keeps the recheck path fully self-
     // contained. An earlier version of this pass explicitly bypassed the
-    // budget, reasoning that population-derived ceilings kept it to "tens, not
+    // budget, reasoning that its render cadence kept it to "tens, not
     // hundreds" of calls a day -- true for the RENDER count, but every one of
     // those calls that finds changed content is a real, billed OpenAI request
     // (up to the full per-call reservation), and nothing
@@ -3713,39 +3714,32 @@ fn run_once(
 }
 
 // ============================================================================
-// Self-scaling re-verification sweep
+// Daily re-verification sweep
 // ============================================================================
 //
 // A SEPARATE pass from `run_once`'s hourly discovery/description crawl (see
-// `--recheck`), meant to run about once a day. It walks the LIVE index —
-// `atlasctl show --json`, never the pending queue — and re-fetches whatever a
-// local backoff schedule says is due, comparing the fresh content against what
-// is published and either correcting it, flagging it for a curator, or simply
-// noting "still the same" and backing off further.
+// `--recheck`), run once a day by `atlas-recheck.timer`. It walks the LIVE index
+// (`atlasctl show --json`, never the pending queue), re-renders every
+// crawler-described site that is due, and compares a fingerprint of the fresh
+// text with the one recorded last time. Rendering costs no tokens; only a
+// fingerprint that DIFFERS from a recorded one leads to an LLM call, which then
+// corrects the published title/snippet or flags the entry for a curator.
 //
 // The schedule itself (`RecheckSchedule`) is crawler-local bookkeeping, NEVER
-// published to the signed contract: the interval-doubling cadence is a
-// scheduling optimization, not something a visitor needs to see, and every
-// write to a signed entry costs a version bump and network propagation.
+// published to the signed contract: every write to a signed entry costs a
+// version bump and network propagation, so the sweep writes only on a real
+// change.
 
-/// Target aggregate daily re-checks for the STANDARD tier once the fixed
-/// 28-day ceiling starts stretching (see [`RecheckTier::ceiling_secs`]). At or
-/// below `28 * 20 = 560` standard entries the ceiling stays at the fixed
-/// floor; beyond that it stretches so aggregate daily re-check volume across
-/// the WHOLE standard population stays near this figure, rather than growing
-/// linearly with the index.
-const TARGET_DAILY_RENDERS_STANDARD: u64 = 20;
-
-/// Same idea, HIGH-DRIFT tier — its OWN budget, not shared with standard. A
-/// large low-risk static population must not crowd out checks on the smaller,
-/// more consequential high-risk population, which is exactly the category most
-/// likely to drift and most consequential if it does.
-const TARGET_DAILY_RENDERS_HIGHDRIFT: u64 = 10;
-
-const RECHECK_STANDARD_START_SECS: u64 = 3 * 86_400;
-const RECHECK_STANDARD_FLOOR_SECS: u64 = 28 * 86_400;
-const RECHECK_HIGHDRIFT_START_SECS: u64 = 86_400;
-const RECHECK_HIGHDRIFT_FLOOR_SECS: u64 = 7 * 86_400;
+/// How long after a check an entry is due again: just under a day, not exactly
+/// one. The timer fires daily with up to an hour of random delay, so an interval
+/// of exactly 24h would find a check made at 00:50 not yet due at 00:10 the next
+/// night and skip a day. Every entry is therefore checked on every daily firing.
+///
+/// This replaced an exponential backoff (3 days doubling to 28, stretched further
+/// as the index grew), under which a renamed site could stay listed under its old
+/// name for a month. Renders cost no tokens, and `--recheck-max` still bounds one
+/// pass, so a fixed daily cadence costs only render time.
+const RECHECK_INTERVAL_SECS: u64 = 20 * 3600;
 
 /// Consecutive unreachable checks before `--verified unreachable` is stamped.
 /// Mirrors [`THIN_VERDICT_RUNS`]'s precedent: ordinary transient unavailability
@@ -3754,70 +3748,35 @@ const RECHECK_HIGHDRIFT_FLOOR_SECS: u64 = 7 * 86_400;
 /// hiccuped" becomes "this is probably actually down".
 const RECHECK_UNREACHABLE_STRIKES: u32 = 3;
 
-/// Which backoff tier a live entry belongs to.
-///
-/// High-drift entries (app-hosted resources) are checked far more often on a far shorter ceiling than
-/// everything else, and out of their OWN population-derived budget (see
-/// `TARGET_DAILY_RENDERS_HIGHDRIFT`'s doc for why it must not share with
-/// standard).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RecheckTier {
-    Standard,
-    HighDrift,
-}
-
-impl RecheckTier {
-    /// `app:` locators drift because the app can republish anything behind the
-    /// same handle at any time.
-    fn of(locator: &str) -> Self {
-        if locator.starts_with("app:") {
-            Self::HighDrift
-        } else {
-            Self::Standard
-        }
-    }
-
-    fn start_secs(self) -> u64 {
-        match self {
-            Self::Standard => RECHECK_STANDARD_START_SECS,
-            Self::HighDrift => RECHECK_HIGHDRIFT_START_SECS,
-        }
-    }
-
-    fn floor_secs(self) -> u64 {
-        match self {
-            Self::Standard => RECHECK_STANDARD_FLOOR_SECS,
-            Self::HighDrift => RECHECK_HIGHDRIFT_FLOOR_SECS,
-        }
-    }
-
-    fn target_daily(self) -> u64 {
-        match self {
-            Self::Standard => TARGET_DAILY_RENDERS_STANDARD,
-            Self::HighDrift => TARGET_DAILY_RENDERS_HIGHDRIFT,
-        }
-    }
-
-    /// The population-derived ceiling: the fixed floor, or stretched so
-    /// aggregate daily volume across `population` entries of THIS tier stays
-    /// near `target_daily`. `population / target_daily` is a count of DAYS;
-    /// multiplying by 86 400 turns it into the ceiling in seconds.
-    fn ceiling_secs(self, population: usize) -> u64 {
-        let stretched_days = population as u64 / self.target_daily().max(1);
-        self.floor_secs().max(stretched_days.saturating_mul(86_400))
-    }
-}
+/// The `verified.status` value the sweep stamps on a resource it found gone.
+const UNREACHABLE_STATUS: &str = "unreachable";
 
 /// One row of `atlasctl show --json`, the fields the sweep needs.
 struct LiveEntry {
     subject_id: String,
     version: u64,
     locator: String,
+    /// `kind` as published (`Site`, `App`, `Room`), if present.
+    kind: Option<String>,
+    /// `verified.status` as published, if the entry has ever been verified.
+    verified_status: Option<String>,
     /// When the entry was minted. First seen is canonical for duplicates (#68).
     added_at: Option<u64>,
     /// `class.landing` is present and is not `general`.
     landing_not_general: bool,
     has_adult_sections: bool,
+}
+
+impl LiveEntry {
+    /// Whether the recheck sweep may re-describe this entry. Only crawler-
+    /// described `Site` entries: a `Room` is maintained by `atlasctl
+    /// room-refresh` from the room's own state, and an `App` entry is written by
+    /// hand. Both front a live chat UI whose text changes every day, so
+    /// rechecking them would call the LLM daily and replace curated text with an
+    /// LLM description of whatever messages happened to be on screen.
+    fn recheckable(&self) -> bool {
+        self.kind.as_deref() == Some("Site")
+    }
 }
 
 /// The reason logged when the entry's own live flags decided it, not the model.
@@ -4598,6 +4557,8 @@ fn parse_live_index(json: &[u8]) -> Result<Vec<LiveEntry>> {
                 subject_id: r["subject_id"].as_str()?.to_string(),
                 version: r["version"].as_u64()?,
                 locator: r["locator"].as_str()?.to_string(),
+                kind: r["kind"].as_str().map(str::to_string),
+                verified_status: r["verified"]["status"].as_str().map(str::to_string),
                 added_at: r["added_at"].as_u64(),
                 landing_not_general: r["class"]["landing"]
                     .as_str()
@@ -4823,20 +4784,19 @@ impl RecheckSchedule {
         }
     }
 
-    /// First sighting of a subject: seed it due at its tier's starting
-    /// interval from now, rather than immediately. It was just classified
-    /// fresh by the ordinary crawl (or freshly seen by this sweep for the
-    /// first time), so there is nothing new to learn by re-fetching it the
-    /// same day.
-    fn seed_if_new(&mut self, subject: &str, tier: RecheckTier, now: u64) {
+    /// First sighting of a subject: due at once, with no fingerprint. The
+    /// first check only records a baseline (see `run_recheck_pass`), so being
+    /// due immediately costs a render and no tokens, and it means a site's
+    /// changes are tracked from the next day on.
+    fn seed_if_new(&mut self, subject: &str, now: u64) {
         if self.entries.contains_key(subject) {
             return;
         }
         self.entries.insert(
             subject.to_string(),
             RecheckEntry {
-                next_check_due: now.saturating_add(tier.start_secs()),
-                current_interval_secs: tier.start_secs(),
+                next_check_due: now,
+                current_interval_secs: RECHECK_INTERVAL_SECS,
                 last_content_hash: None,
                 last_checked_at: now,
                 consecutive_unreachable: 0,
@@ -4851,37 +4811,38 @@ impl RecheckSchedule {
             .is_some_and(|e| now >= e.next_check_due)
     }
 
+    /// When `subject` falls due, for ordering a pass longest-waiting first.
+    fn due_at(&self, subject: &str) -> u64 {
+        self.entries.get(subject).map_or(0, |e| e.next_check_due)
+    }
+
     fn last_hash(&self, subject: &str) -> Option<ThinPrint> {
         self.entries.get(subject).and_then(|e| e.last_content_hash)
     }
 
-    /// Nothing changed: double the interval (capped at the tier's
-    /// population-derived ceiling), and clear the unreachable streak — a
-    /// SUCCESSFUL fetch that merely matched the prior fingerprint proves the
-    /// resource is reachable regardless of any earlier misses.
-    fn record_unchanged(&mut self, subject: &str, ceiling: u64, now: u64) {
+    /// A successful check: record `hash` as the content now published (it is
+    /// unchanged, a first baseline, or a change that was just acted on), make
+    /// the subject due again tomorrow, and clear the unreachable streak. A
+    /// SUCCESSFUL fetch proves the resource is reachable regardless of any
+    /// earlier misses.
+    fn record_checked(&mut self, subject: &str, hash: ThinPrint, now: u64) {
         if let Some(e) = self.entries.get_mut(subject) {
-            e.current_interval_secs = e.current_interval_secs.saturating_mul(2).min(ceiling);
-            e.next_check_due = now.saturating_add(e.current_interval_secs);
-            e.last_checked_at = now;
+            e.last_content_hash = Some(hash);
             e.consecutive_unreachable = 0;
+            e.current_interval_secs = RECHECK_INTERVAL_SECS;
+            e.next_check_due = now.saturating_add(RECHECK_INTERVAL_SECS);
+            e.last_checked_at = now;
             self.dirty = true;
         }
     }
 
-    /// Content changed (or this is the first fingerprint ever recorded for the
-    /// subject): reset the interval to the tier's starting value. A page that
-    /// just changed is more likely to change again soon than one that has been
-    /// stable for weeks — the responsive half of the schedule, which must not
-    /// degrade regardless of index size; only the "keep re-confirming something
-    /// stable" half is allowed to lengthen.
-    fn record_changed(&mut self, subject: &str, tier: RecheckTier, hash: ThinPrint, now: u64) {
+    /// Due again tomorrow, touching nothing else: for an entry decided without
+    /// a fetch, or one whose unreachable stamp is on record.
+    fn reschedule(&mut self, subject: &str, now: u64) {
         if let Some(e) = self.entries.get_mut(subject) {
-            e.current_interval_secs = tier.start_secs();
-            e.next_check_due = now.saturating_add(tier.start_secs());
-            e.last_content_hash = Some(hash);
+            e.current_interval_secs = RECHECK_INTERVAL_SECS;
+            e.next_check_due = now.saturating_add(RECHECK_INTERVAL_SECS);
             e.last_checked_at = now;
-            e.consecutive_unreachable = 0;
             self.dirty = true;
         }
     }
@@ -4899,26 +4860,69 @@ impl RecheckSchedule {
     }
 }
 
-/// One pass of the self-scaling re-verification sweep. See the module doc
-/// above this section, and `--recheck`.
+/// Why a successful fetch says nothing about whether the site changed, if it
+/// does not. Its text differs from any real render of the same unchanged site,
+/// so comparing it would spend tokens describing a fallback page and could
+/// publish that description. The subject records nothing and stays due.
+///
+/// - Not rendered: the renderer failed (or none is configured) and the static
+///   fallback answered, which is the app shell, not the site.
+/// - A truncated app walk: an arbitrary prefix of the site's pages. Same rule
+///   `index_page` refuses on.
+fn fetch_inconclusive(page: &Page) -> Option<&'static str> {
+    if page.truncated && !page.extra_texts.is_empty() {
+        Some("app walk cut short")
+    } else if !page.rendered {
+        Some("not rendered")
+    } else {
+        None
+    }
+}
+
+/// What a fresh fingerprint means against the one recorded last time.
+#[derive(Debug, PartialEq, Eq)]
+enum ContentVerdict {
+    /// Nothing recorded yet: record this one, and call no model.
+    Baseline,
+    Unchanged,
+    /// The only verdict that may spend tokens.
+    Changed,
+}
+
+/// A first sighting is a baseline, not a change. There is nothing to compare
+/// against, so the description published when the site was indexed is taken as
+/// current. Treating it as a change would re-describe the whole index the day
+/// the sweep is first enabled, every site again whenever the schedule file is
+/// lost, and every new entry the day after it was described.
+fn content_verdict(prev: Option<ThinPrint>, fresh: ThinPrint) -> ContentVerdict {
+    match prev {
+        None => ContentVerdict::Baseline,
+        Some(p) if p == fresh => ContentVerdict::Unchanged,
+        Some(_) => ContentVerdict::Changed,
+    }
+}
+
+/// One pass of the daily re-verification sweep. See the section comment above
+/// and `--recheck`.
 ///
 /// Enumerates the LIVE index via `atlasctl show --json` (never a second fetch
 /// mechanism — that one already exists and produces exactly what is needed),
-/// walks whatever the local schedule says is due (bounded by
-/// `--recheck-max`), and for each: re-fetches through the SAME
-/// `get_page_enumerating` path
-/// new locators use, fingerprints the content exactly as `ThinPrint`/
-/// `normalise_text`/`fnv1a64` already do for thin-content retirement, and acts
-/// on what it finds — see the outcome branches inline below for the specific
-/// rule each one follows.
+/// walks the recheckable entries the local schedule says are due (longest
+/// waiting first, bounded by `--recheck-max`), and for each: re-fetches through
+/// the SAME `get_page_enumerating` path new locators use, fingerprints the
+/// content exactly as `ThinPrint`/`normalise_text`/`fnv1a64` already do for
+/// thin-content retirement, and acts on what it finds — see the outcome
+/// branches inline below for the specific rule each one follows.
 ///
-/// Routes every reclassification through the SAME `Budget` the ordinary crawl
-/// uses via `try_take`/`settle`, so `--monthly-max` bounds this pass too. The
-/// population-derived ceilings keep the RENDER count small (tens, not
-/// hundreds, a day) but every render whose content changed is a real, billed
-/// OpenAI call, up to a full reservation, and nothing
-/// about "renders are cheap" makes that call free. `--recheck-max` remains a
-/// separate safety valve on top, not a substitute for the money cap.
+/// Tokens are spent ONLY when a fingerprint differs from one already recorded.
+/// A first sighting records a baseline and stops; a fetch that could not see
+/// the real site (the renderer failed and the static fallback answered, or an
+/// app walk was cut short) is inconclusive and records nothing, because its
+/// text differs from a real render of the same unchanged site. A changed page
+/// is re-described through the SAME `Budget` the ordinary crawl uses via
+/// `try_take`/`settle`, so `--monthly-max` bounds this pass too.
+/// `--recheck-max` remains a separate safety valve on top, not a substitute for
+/// the money cap.
 fn run_recheck_pass(
     cli: &Cli,
     recheck_state_path: &Path,
@@ -4927,24 +4931,16 @@ fn run_recheck_pass(
     prices: &Prices,
     now: u64,
 ) -> Result<()> {
-    let live = fetch_live_index(cli)?;
+    let live: Vec<LiveEntry> = fetch_live_index(cli)?
+        .into_iter()
+        .filter(LiveEntry::recheckable)
+        .collect();
     let live_ids: HashSet<String> = live.iter().map(|e| e.subject_id.clone()).collect();
 
     let mut schedule = RecheckSchedule::load(recheck_state_path);
     schedule.prune_to(&live_ids);
-
-    // Tiers and population counts come from the SAME snapshot.
-    let mut standard_pop = 0usize;
-    let mut highdrift_pop = 0usize;
-    let mut tier_of: HashMap<String, RecheckTier> = HashMap::new();
     for e in &live {
-        let tier = RecheckTier::of(&e.locator);
-        match tier {
-            RecheckTier::Standard => standard_pop += 1,
-            RecheckTier::HighDrift => highdrift_pop += 1,
-        }
-        tier_of.insert(e.subject_id.clone(), tier);
-        schedule.seed_if_new(&e.subject_id, tier, now);
+        schedule.seed_if_new(&e.subject_id, now);
     }
 
     let key = std::env::var("OPENAI_API_KEY")
@@ -4966,27 +4962,31 @@ fn run_recheck_pass(
     let registry = AppRegistryView::load(cli);
     let mut decisions = DecisionLog::open(decisions_path);
 
+    // Longest-waiting first. Ordering by subject id instead would hand the same
+    // first `--recheck-max` subjects every pass once the index outgrew the cap,
+    // and the rest would never be checked at all.
     let mut due: Vec<&LiveEntry> = live
         .iter()
         .filter(|e| schedule.is_due(&e.subject_id, now))
         .collect();
-    due.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
+    due.sort_by(|a, b| {
+        (schedule.due_at(&a.subject_id), &a.subject_id)
+            .cmp(&(schedule.due_at(&b.subject_id), &b.subject_id))
+    });
     due.truncate(cli.recheck_max);
 
     let mut checked = 0usize;
+    let mut baselined = 0usize;
     let mut unchanged = 0usize;
     let mut corrected = 0usize;
     let mut flagged = 0usize;
+    let mut inconclusive = 0usize;
     let mut unreachable_marked = 0usize;
+    let mut restored = 0usize;
     let mut skipped_no_key = 0usize;
     let mut skipped_no_budget = 0usize;
 
     for e in due {
-        let tier = tier_of[&e.subject_id];
-        let ceiling = tier.ceiling_secs(match tier {
-            RecheckTier::Standard => standard_pop,
-            RecheckTier::HighDrift => highdrift_pop,
-        });
         // An entry published as anything but general is decided by its own live
         // flags, before any fetch, budget or model call: it is flagged for
         // `--not-general-tombstone` and never re-published as general.
@@ -5002,11 +5002,14 @@ fn run_recheck_pass(
                      landing and adult-sections flags, not the model) — flagging",
                     e.subject_id
                 );
-                schedule.record_unchanged(&e.subject_id, ceiling, now);
+                schedule.reschedule(&e.subject_id, now);
                 flagged += 1;
             }
             continue;
         }
+        // The version this pass's next write must name. `atlasctl update` mints
+        // `cur_version + 1`, so a write earlier in this iteration moves it.
+        let mut version = e.version;
         let app = registry.app_of(&e.locator);
         let enumerate = app
             .as_ref()
@@ -5015,25 +5018,44 @@ fn run_recheck_pass(
             Err(err) => {
                 eprintln!("  recheck: {} unreachable ({err:#})", e.subject_id);
                 checked += 1;
-                if schedule.record_unreachable(&e.subject_id, now)
-                    && recheck_update(cli, &e.subject_id, e.version, "unreachable", None).is_ok()
-                {
-                    unreachable_marked += 1;
-                    // Back off like an unchanged result once the stamp is
-                    // actually on record: a confirmed-dead resource must not be
-                    // re-hammered daily forever. If the stamp FAILED to
-                    // publish, the schedule is left untouched on purpose — the
+                if schedule.record_unreachable(&e.subject_id, now) {
+                    if e.verified_status.as_deref() == Some(UNREACHABLE_STATUS) {
+                        // Already on record from an earlier pass. Stamping it
+                        // again would mint a signed version every day for as
+                        // long as the site stays down, and say nothing new.
+                        schedule.reschedule(&e.subject_id, now);
+                    } else if recheck_update(cli, &e.subject_id, version, UNREACHABLE_STATUS, None)
+                        .is_ok()
+                    {
+                        unreachable_marked += 1;
+                        schedule.reschedule(&e.subject_id, now);
+                    }
+                    // If the stamp FAILED to publish, the schedule is left
+                    // untouched on purpose: the subject stays due, and the
                     // strike count `record_unreachable` already bumped stands,
-                    // so the next pass either hits the threshold again
-                    // immediately (retrying the stamp) or the resource comes
-                    // back and the streak clears normally. Backing off here on
-                    // a failed publish would assert "confirmed dead" for a
-                    // status nobody ever recorded.
-                    schedule.record_unchanged(&e.subject_id, ceiling, now);
+                    // so the next pass either retries the stamp or the resource
+                    // comes back and the streak clears normally.
                 }
             }
             Ok(page) => {
+                if let Some(why) = fetch_inconclusive(&page) {
+                    eprintln!(
+                        "  recheck: {} inconclusive ({why}) — nothing recorded",
+                        e.subject_id
+                    );
+                    inconclusive += 1;
+                    continue;
+                }
                 checked += 1;
+                // It answered, so a standing "unreachable" stamp is now wrong.
+                // On failure nothing else changes: the content comparison below
+                // still runs, and the next pass retries the restore.
+                if e.verified_status.as_deref() == Some(UNREACHABLE_STATUS)
+                    && recheck_update(cli, &e.subject_id, version, "live", None).is_ok()
+                {
+                    version += 1;
+                    restored += 1;
+                }
                 // Same widened view `index_page` classifies from, so a
                 // re-checked resource is judged by the identical rule a
                 // freshly-discovered one is — otherwise a page whose head
@@ -5042,15 +5064,23 @@ fn run_recheck_pass(
                 let body = page.text_for_classification();
                 let visible = body.trim().chars().count();
                 let print = ThinPrint::of(&body, visible);
-                if schedule.last_hash(&e.subject_id) == Some(print) {
-                    schedule.record_unchanged(&e.subject_id, ceiling, now);
-                    unchanged += 1;
-                    continue;
+                match content_verdict(schedule.last_hash(&e.subject_id), print) {
+                    ContentVerdict::Baseline => {
+                        schedule.record_checked(&e.subject_id, print, now);
+                        baselined += 1;
+                        continue;
+                    }
+                    ContentVerdict::Unchanged => {
+                        schedule.record_checked(&e.subject_id, print, now);
+                        unchanged += 1;
+                        continue;
+                    }
+                    ContentVerdict::Changed => {}
                 }
-                // Content differs from the last check (or there is no prior
-                // fingerprint at all). Too thin to safely classify at all —
-                // same floor a new locator is judged on — is itself worth a
-                // curator's look rather than a silent LLM guess on ~nothing.
+                // Content differs from the last check. Too thin to safely
+                // classify at all — same floor a new locator is judged on — is
+                // itself worth a curator's look rather than a silent LLM guess
+                // on ~nothing.
                 if visible < MIN_DESCRIBABLE_CHARS {
                     // Gated on the log write succeeding, matching `index_page`'s
                     // established discipline elsewhere in this file: advancing
@@ -5070,7 +5100,7 @@ fn run_recheck_pass(
                              flagging for review",
                             e.subject_id
                         );
-                        schedule.record_changed(&e.subject_id, tier, print, now);
+                        schedule.record_checked(&e.subject_id, print, now);
                         flagged += 1;
                     }
                     continue;
@@ -5111,11 +5141,10 @@ fn run_recheck_pass(
                         // success here would make a correction that never
                         // landed indistinguishable, on the next pass, from one
                         // that did, and it would never be retried.
-                        if recheck_update(cli, &e.subject_id, e.version, "live", Some(&desc))
-                            .is_ok()
+                        if recheck_update(cli, &e.subject_id, version, "live", Some(&desc)).is_ok()
                         {
                             corrected += 1;
-                            schedule.record_changed(&e.subject_id, tier, print, now);
+                            schedule.record_checked(&e.subject_id, print, now);
                         }
                     }
                     Some(Admission::Refuse(outcome)) => {
@@ -5148,7 +5177,7 @@ fn run_recheck_pass(
                                 e.subject_id,
                                 outcome.token()
                             );
-                            schedule.record_changed(&e.subject_id, tier, print, now);
+                            schedule.record_checked(&e.subject_id, print, now);
                             flagged += 1;
                         }
                     }
@@ -5161,11 +5190,12 @@ fn run_recheck_pass(
         eprintln!("warn: recheck schedule could not be fully persisted this pass");
     }
     eprintln!(
-        "recheck complete: {checked} checked / {unchanged} unchanged / {corrected} corrected \
-         / {flagged} flagged / {unreachable_marked} marked unreachable / {skipped_no_key} \
-         skipped (no key) / {skipped_no_budget} skipped (budget) — {} standard, {} \
-         high-drift entries tracked",
-        standard_pop, highdrift_pop
+        "recheck complete: {checked} checked / {baselined} baselined / {unchanged} \
+         unchanged / {corrected} corrected / {flagged} flagged / {inconclusive} \
+         inconclusive / {unreachable_marked} marked unreachable / {restored} restored \
+         to live / {skipped_no_key} skipped (no key) / {skipped_no_budget} skipped \
+         (budget) — {} sites tracked",
+        live.len()
     );
     Ok(())
 }
@@ -11171,6 +11201,8 @@ mod tests {
             subject_id: format!("s-{landing}-{adult_sections}"),
             version: 3,
             locator: format!("freenet:{RIVER}/{landing}-{adult_sections}"),
+            kind: Some("Site".into()),
+            verified_status: None,
             added_at: None,
             landing_not_general: landing != "general",
             has_adult_sections: adult_sections,
@@ -11668,69 +11700,251 @@ mod tests {
         }
     }
 
-    // --- self-scaling re-verification ---
+    // --- daily re-verification ---
 
+    fn print(hash: u64) -> ThinPrint {
+        ThinPrint { visible: 300, hash }
+    }
+
+    /// The token rule the sweep exists to keep: only a fingerprint that differs
+    /// from a RECORDED one may reach the model. A first sighting is a baseline.
     #[test]
-    fn recheck_tier_is_high_drift_for_app_entries() {
+    fn only_a_change_against_a_recorded_fingerprint_is_a_change() {
+        assert_eq!(content_verdict(None, print(1)), ContentVerdict::Baseline);
         assert_eq!(
-            RecheckTier::of("app:delta/AWPjDQdKey"),
-            RecheckTier::HighDrift,
-            "an app-hosted locator can republish anything behind the same handle"
+            content_verdict(Some(print(1)), print(1)),
+            ContentVerdict::Unchanged
         );
         assert_eq!(
-            RecheckTier::of(&format!("freenet:{RIVER}/")),
-            RecheckTier::Standard
+            content_verdict(Some(print(1)), print(2)),
+            ContentVerdict::Changed
+        );
+        // The visible count is part of the fingerprint too.
+        assert_eq!(
+            content_verdict(
+                Some(ThinPrint {
+                    visible: 10,
+                    hash: 1
+                }),
+                ThinPrint {
+                    visible: 11,
+                    hash: 1
+                }
+            ),
+            ContentVerdict::Changed
         );
     }
 
-    /// At or below `floor_days * target_daily` entries the ceiling stays at the
-    /// fixed floor; beyond that it stretches so aggregate daily volume stays
-    /// near `target_daily` regardless of how large the index grows.
+    /// The pass must ask `content_verdict` before the model, and call the model
+    /// only on `Changed`: the rule above is worthless if the pass does not use it.
     #[test]
-    fn recheck_ceiling_stretches_only_past_the_break_point() {
-        let break_point = (RECHECK_STANDARD_FLOOR_SECS / 86_400) * TARGET_DAILY_RENDERS_STANDARD;
-        assert_eq!(break_point, 560, "test premise: 28 days * 20/day");
+    fn the_recheck_pass_calls_the_model_only_after_a_changed_verdict() {
+        let src = include_str!("main.rs");
+        let pass = &src[src.find("fn run_recheck_pass(").unwrap()..];
+        let pass = &pass[..pass.find("\n}\n").unwrap()];
+        let verdict = pass
+            .find("content_verdict(")
+            .expect("pass uses content_verdict");
+        let gate = pass
+            .find("fetch_inconclusive(&page)")
+            .expect("pass gates on the fetch");
+        let model = pass.find("describe_llm(").expect("pass calls the model");
+        assert!(gate < verdict && verdict < model);
+        assert_eq!(pass.matches("describe_llm(").count(), 1);
+        // Every arm but `Changed` leaves the iteration, so only `Changed` can
+        // fall through to the model below the match.
+        let arms = &pass[verdict..];
+        let arms = &arms[..arms.find("ContentVerdict::Changed => {}").unwrap()];
+        for arm in [
+            "ContentVerdict::Baseline => {",
+            "ContentVerdict::Unchanged => {",
+        ] {
+            let body = &arms[arms.find(arm).expect(arm)..];
+            let body = &body[..body.find("\n                    }").unwrap()];
+            assert!(body.contains("continue;"), "{arm} must not reach the model");
+        }
+    }
+
+    fn page(rendered: bool, truncated: bool, extra: usize) -> Page {
+        Page {
+            html: String::new(),
+            text: "x".repeat(300),
+            extra_pages: vec![String::new(); extra],
+            extra_texts: vec!["y".repeat(300); extra],
+            truncated,
+            rendered,
+        }
+    }
+
+    /// A fetch that did not see the real site must not be compared: its text
+    /// differs from a real render of the same, unchanged site.
+    #[test]
+    fn a_fallback_or_cut_short_fetch_is_inconclusive() {
+        assert_eq!(fetch_inconclusive(&page(true, false, 0)), None);
+        assert_eq!(fetch_inconclusive(&page(true, false, 3)), None);
         assert_eq!(
-            RecheckTier::Standard.ceiling_secs(break_point as usize),
-            RECHECK_STANDARD_FLOOR_SECS,
-            "at the break point the ceiling is still exactly the fixed floor"
+            fetch_inconclusive(&page(false, false, 0)),
+            Some("not rendered")
         );
         assert_eq!(
-            RecheckTier::Standard.ceiling_secs(break_point as usize - 1),
-            RECHECK_STANDARD_FLOOR_SECS,
-            "short of the break point the ceiling must not stretch at all"
+            fetch_inconclusive(&page(true, true, 2)),
+            Some("app walk cut short")
         );
-        let doubled = RecheckTier::Standard.ceiling_secs(break_point as usize * 2);
+        // Truncated with nothing captured past the entry page is still the
+        // whole of what was seen, as `index_page` treats it.
+        assert_eq!(fetch_inconclusive(&page(true, true, 0)), None);
+    }
+
+    /// Rooms and hand-written app entries are not crawler descriptions; their
+    /// text is maintained elsewhere and their pages are live chat.
+    #[test]
+    fn only_site_entries_are_rechecked() {
+        let json = r#"[
+          {"subject_id":"s","version":1,"locator":"freenet:A/","kind":"Site"},
+          {"subject_id":"r","version":1,"locator":"app:river/R","kind":"Room"},
+          {"subject_id":"a","version":1,"locator":"freenet:B/","kind":"App"},
+          {"subject_id":"x","version":1,"locator":"freenet:C/"}
+        ]"#;
+        let live = parse_live_index(json.as_bytes()).unwrap();
+        let ids: Vec<&str> = live
+            .iter()
+            .filter(|e| e.recheckable())
+            .map(|e| e.subject_id.as_str())
+            .collect();
+        assert_eq!(ids, ["s"]);
+    }
+
+    #[test]
+    fn the_live_index_carries_verified_status() {
+        let json = r#"[
+          {"subject_id":"v","version":4,"locator":"freenet:A/","kind":"Site",
+           "verified":{"last_verified_at":1,"status":"unreachable"}},
+          {"subject_id":"n","version":1,"locator":"freenet:B/","kind":"Site","verified":null}
+        ]"#;
+        let live = parse_live_index(json.as_bytes()).unwrap();
+        assert_eq!(live[0].verified_status.as_deref(), Some(UNREACHABLE_STATUS));
+        assert_eq!(live[1].verified_status, None);
+    }
+
+    /// The timer fires once a day with up to an hour of jitter, so the interval
+    /// must be short enough that every subject is due at every firing.
+    #[test]
+    fn a_checked_subject_is_due_at_the_next_daily_firing() {
+        let f = TmpFile::new("recheck-daily");
+        let mut s = RecheckSchedule::load(f.path());
+        let now = 1_000_000;
+        // Worst case: checked an hour late, next firing on time.
+        let next_firing = now + 23 * 3600;
+        s.seed_if_new("sub1", now);
+        s.record_checked("sub1", print(1), now);
+        assert!(!s.is_due("sub1", now), "not due again the same pass");
+        assert!(s.is_due("sub1", next_firing));
+        s.reschedule("sub1", now);
+        assert!(!s.is_due("sub1", now));
+        assert!(s.is_due("sub1", next_firing));
+        assert_eq!(
+            s.entries.get("sub1").unwrap().current_interval_secs,
+            RECHECK_INTERVAL_SECS,
+            "no backoff: the interval never grows"
+        );
+    }
+
+    /// A subject the schedule has never seen is due at once with no
+    /// fingerprint, so its first check records a baseline.
+    #[test]
+    fn recheck_schedule_seeds_new_subjects_due_now_without_a_fingerprint() {
+        let f = TmpFile::new("recheck-seed");
+        let mut s = RecheckSchedule::load(f.path());
+        let now = 1_000_000;
+        assert!(!s.is_due("sub1", now), "an unknown subject must not be due");
+        s.seed_if_new("sub1", now);
+        assert!(s.is_due("sub1", now));
+        assert_eq!(s.last_hash("sub1"), None);
+        // Seeding again must be a no-op — it must not reset an existing schedule.
+        s.record_checked("sub1", print(7), now);
+        s.seed_if_new("sub1", now);
+        assert_eq!(s.last_hash("sub1"), Some(print(7)));
         assert!(
-            doubled > RECHECK_STANDARD_FLOOR_SECS,
-            "well past the break point the ceiling MUST stretch, or the sweep's \
-             aggregate volume grows linearly with the index forever"
-        );
-        assert_eq!(
-            doubled,
-            RECHECK_STANDARD_FLOOR_SECS * 2,
-            "and it stretches proportionally: double the population, double the ceiling"
+            !s.is_due("sub1", now),
+            "seed_if_new must not clobber a schedule"
         );
     }
 
-    /// High-drift has its OWN target, never the standard one — a large low-risk
-    /// static population must not crowd out checks on the smaller high-risk
-    /// population by inflating a SHARED ceiling.
     #[test]
-    fn recheck_tiers_do_not_share_a_population_budget() {
-        // A huge standard population must never affect the high-drift ceiling.
-        assert_eq!(
-            RecheckTier::HighDrift.ceiling_secs(1_000_000),
-            RecheckTier::HighDrift
-                .floor_secs()
-                .max((1_000_000 / TARGET_DAILY_RENDERS_HIGHDRIFT) * 86_400),
-            "high-drift's ceiling must be driven by ITS OWN population, not a \
-             combined figure"
+    fn the_longest_waiting_subject_is_due_first() {
+        let f = TmpFile::new("recheck-order");
+        let mut s = RecheckSchedule::load(f.path());
+        s.seed_if_new("a", 500);
+        s.seed_if_new("b", 100);
+        assert!(s.due_at("b") < s.due_at("a"));
+    }
+
+    /// Three consecutive misses is the strike threshold; fewer must not trip it,
+    /// and a fetch that SUCCEEDS must clear the streak even mid-count.
+    #[test]
+    fn recheck_unreachable_strikes_out_at_three_and_a_hit_clears_it() {
+        let f = TmpFile::new("recheck-unreachable");
+        let mut s = RecheckSchedule::load(f.path());
+        let now = 1_000_000;
+        s.seed_if_new("sub1", now);
+
+        assert!(!s.record_unreachable("sub1", now), "strike 1 of 3");
+        assert!(!s.record_unreachable("sub1", now), "strike 2 of 3");
+        // A successful check between misses must clear the streak.
+        s.record_checked("sub1", print(1), now);
+        assert_eq!(s.entries.get("sub1").unwrap().consecutive_unreachable, 0);
+        assert!(!s.record_unreachable("sub1", now), "strike 1 of 3, again");
+        assert!(!s.record_unreachable("sub1", now), "strike 2 of 3, again");
+        assert!(
+            s.record_unreachable("sub1", now),
+            "the THIRD consecutive miss must trip the threshold"
         );
-        assert_ne!(
-            RecheckTier::Standard.start_secs(),
-            RecheckTier::HighDrift.start_secs(),
-            "the two tiers must have independently tunable starting intervals"
+    }
+
+    /// A subject dropped from the live index (removed, tombstoned) must not be
+    /// tracked forever — the schedule is bookkeeping for what IS published, not
+    /// an independent record.
+    #[test]
+    fn recheck_schedule_prunes_subjects_no_longer_live() {
+        let f = TmpFile::new("recheck-prune");
+        let mut s = RecheckSchedule::load(f.path());
+        let now = 1_000_000;
+        s.seed_if_new("sub1", now);
+        s.seed_if_new("sub2", now);
+        s.prune_to(&["sub1".to_string()].into_iter().collect());
+        assert!(s.entries.contains_key("sub1"));
+        assert!(!s.entries.contains_key("sub2"), "sub2 must be pruned");
+    }
+
+    /// The schedule persists across a reload — same atomic-write, same
+    /// tab-separated-line convention as `Quarantine`/`Pending`.
+    #[test]
+    fn recheck_schedule_survives_a_reload() {
+        let f = TmpFile::new("recheck-persist");
+        {
+            let mut s = RecheckSchedule::load(f.path());
+            let now = 1_000_000;
+            s.seed_if_new("sub1", now);
+            s.record_checked(
+                "sub1",
+                ThinPrint {
+                    visible: 42,
+                    hash: 99,
+                },
+                now,
+            );
+            assert!(s.save());
+        }
+        let reloaded = RecheckSchedule::load(f.path());
+        let e = reloaded.entries.get("sub1").expect("must survive a reload");
+        assert_eq!(e.current_interval_secs, RECHECK_INTERVAL_SECS);
+        assert_eq!(e.next_check_due, 1_000_000 + RECHECK_INTERVAL_SECS);
+        assert_eq!(
+            e.last_content_hash,
+            Some(ThinPrint {
+                visible: 42,
+                hash: 99
+            })
         );
     }
 
@@ -11754,152 +11968,6 @@ mod tests {
                  or produce a wrong fingerprint"
             );
         }
-    }
-
-    /// A subject the schedule has never seen is NOT due — it must be seeded
-    /// first, at its tier's starting interval, not checked immediately: it was
-    /// just classified fresh by the ordinary crawl.
-    #[test]
-    fn recheck_schedule_seeds_new_subjects_due_later_not_now() {
-        let f = TmpFile::new("recheck-seed");
-        let mut s = RecheckSchedule::load(f.path());
-        let now = 1_000_000;
-        assert!(!s.is_due("sub1", now), "an unknown subject must not be due");
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
-        assert!(
-            !s.is_due("sub1", now),
-            "freshly seeded must not be immediately due"
-        );
-        assert!(
-            s.is_due("sub1", now + RECHECK_STANDARD_START_SECS),
-            "but must become due once its starting interval has elapsed"
-        );
-        // Seeding again must be a no-op — it must not reset an existing schedule.
-        s.record_unchanged("sub1", RECHECK_STANDARD_FLOOR_SECS, now);
-        let due_before = s.entries.get("sub1").unwrap().next_check_due;
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
-        assert_eq!(
-            s.entries.get("sub1").unwrap().next_check_due,
-            due_before,
-            "seed_if_new must not clobber an already-scheduled subject"
-        );
-    }
-
-    /// An unchanged result doubles the interval, capped at the ceiling; a
-    /// changed result resets it to the tier's starting value — the responsive
-    /// half must not degrade regardless of how far the interval has grown.
-    #[test]
-    fn recheck_unchanged_doubles_capped_and_changed_resets() {
-        let f = TmpFile::new("recheck-backoff");
-        let mut s = RecheckSchedule::load(f.path());
-        let now = 1_000_000;
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
-        let ceiling = RECHECK_STANDARD_FLOOR_SECS;
-
-        s.record_unchanged("sub1", ceiling, now);
-        assert_eq!(
-            s.entries.get("sub1").unwrap().current_interval_secs,
-            RECHECK_STANDARD_START_SECS * 2,
-            "one unchanged check must double the interval"
-        );
-        s.record_unchanged("sub1", ceiling, now);
-        assert_eq!(
-            s.entries.get("sub1").unwrap().current_interval_secs,
-            RECHECK_STANDARD_START_SECS * 4,
-            "and again"
-        );
-        // Doubling forever must stop at the ceiling, not overflow past it.
-        for _ in 0..20 {
-            s.record_unchanged("sub1", ceiling, now);
-        }
-        assert_eq!(
-            s.entries.get("sub1").unwrap().current_interval_secs,
-            ceiling,
-            "the interval must never exceed the population-derived ceiling"
-        );
-
-        // A CHANGED result resets all the way back down, regardless of how far
-        // the interval had grown.
-        let print = ThinPrint {
-            visible: 1,
-            hash: 1,
-        };
-        s.record_changed("sub1", RecheckTier::Standard, print, now);
-        assert_eq!(
-            s.entries.get("sub1").unwrap().current_interval_secs,
-            RECHECK_STANDARD_START_SECS,
-            "a content change must reset to the tier's starting interval, not \
-             merely shrink from wherever it had grown to"
-        );
-        assert_eq!(
-            s.entries.get("sub1").unwrap().last_content_hash,
-            Some(print)
-        );
-    }
-
-    /// Three consecutive misses is the strike threshold; fewer must not trip it,
-    /// and a fetch that SUCCEEDS must clear the streak even mid-count.
-    #[test]
-    fn recheck_unreachable_strikes_out_at_three_and_a_hit_clears_it() {
-        let f = TmpFile::new("recheck-unreachable");
-        let mut s = RecheckSchedule::load(f.path());
-        let now = 1_000_000;
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
-
-        assert!(!s.record_unreachable("sub1", now), "strike 1 of 3");
-        assert!(!s.record_unreachable("sub1", now), "strike 2 of 3");
-        // A successful check between misses must clear the streak.
-        s.record_unchanged("sub1", RECHECK_STANDARD_FLOOR_SECS, now);
-        assert_eq!(s.entries.get("sub1").unwrap().consecutive_unreachable, 0);
-        assert!(!s.record_unreachable("sub1", now), "strike 1 of 3, again");
-        assert!(!s.record_unreachable("sub1", now), "strike 2 of 3, again");
-        assert!(
-            s.record_unreachable("sub1", now),
-            "the THIRD consecutive miss must trip the threshold"
-        );
-    }
-
-    /// A subject dropped from the live index (removed, tombstoned) must not be
-    /// tracked forever — the schedule is bookkeeping for what IS published, not
-    /// an independent record.
-    #[test]
-    fn recheck_schedule_prunes_subjects_no_longer_live() {
-        let f = TmpFile::new("recheck-prune");
-        let mut s = RecheckSchedule::load(f.path());
-        let now = 1_000_000;
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
-        s.seed_if_new("sub2", RecheckTier::Standard, now);
-        s.prune_to(&["sub1".to_string()].into_iter().collect());
-        assert!(s.entries.contains_key("sub1"));
-        assert!(!s.entries.contains_key("sub2"), "sub2 must be pruned");
-    }
-
-    /// The schedule persists across a reload — same atomic-write, same
-    /// tab-separated-line convention as `Quarantine`/`Pending`.
-    #[test]
-    fn recheck_schedule_survives_a_reload() {
-        let f = TmpFile::new("recheck-persist");
-        {
-            let mut s = RecheckSchedule::load(f.path());
-            let now = 1_000_000;
-            s.seed_if_new("sub1", RecheckTier::HighDrift, now);
-            let print = ThinPrint {
-                visible: 42,
-                hash: 99,
-            };
-            s.record_changed("sub1", RecheckTier::HighDrift, print, now);
-            assert!(s.save());
-        }
-        let reloaded = RecheckSchedule::load(f.path());
-        let e = reloaded.entries.get("sub1").expect("must survive a reload");
-        assert_eq!(e.current_interval_secs, RECHECK_HIGHDRIFT_START_SECS);
-        assert_eq!(
-            e.last_content_hash,
-            Some(ThinPrint {
-                visible: 42,
-                hash: 99
-            })
-        );
     }
 
     /// A line with a corrupt field must be dropped entirely, not partially
