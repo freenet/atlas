@@ -4661,18 +4661,22 @@ struct RecheckSchedule {
 fn encode_recheck_hash(h: Option<ThinPrint>) -> String {
     match h {
         None => "-".to_string(),
-        Some(p) => format!("{}:{}", p.visible, p.hash),
+        Some(p) => format!("{RECHECK_PRINT_TAG}{}:{}", p.visible, p.hash),
     }
 }
+
+/// Marks a fingerprint taken the current way (`content_print`: the first
+/// `LLM_TEXT_CHARS` of the text). An untagged value was taken over the whole
+/// text and can never match a current one, so it reads as absent: a free
+/// re-baseline, rather than a paid "change" for every long site.
+const RECHECK_PRINT_TAG: &str = "p2:";
 
 /// Parse the hash column. Anything unrecognised reads as ABSENT — a corrupt
 /// value here only costs one extra reclassification on the next differing
 /// check, never a wrong decision, so failing open is the safe direction
 /// (mirrors `ThinStreak::decode`'s own reasoning).
 fn decode_recheck_hash(s: &str) -> Option<ThinPrint> {
-    if s == "-" {
-        return None;
-    }
+    let s = s.strip_prefix(RECHECK_PRINT_TAG)?;
     let mut f = s.splitn(2, ':');
     let visible: usize = f.next()?.parse().ok()?;
     let hash: u64 = f.next()?.parse().ok()?;
@@ -4852,6 +4856,14 @@ impl RecheckSchedule {
         }
     }
 
+    /// Take back one strike: the miss it counted turned out to be ours.
+    fn forgive_strike(&mut self, subject: &str) {
+        if let Some(e) = self.entries.get_mut(subject) {
+            e.consecutive_unreachable = e.consecutive_unreachable.saturating_sub(1);
+            self.dirty = true;
+        }
+    }
+
     /// Record a miss. Returns true once this is the
     /// `RECHECK_UNREACHABLE_STRIKES`th consecutive one.
     fn record_unreachable(&mut self, subject: &str, now: u64) -> bool {
@@ -4917,11 +4929,12 @@ enum ContentVerdict {
     /// Nothing recorded yet: record this one, and call no model.
     Baseline,
     Unchanged,
-    /// A site that had content now renders as too thin to describe. Far more
-    /// often a render that caught the page before its content arrived than a
-    /// site that emptied itself, and recording it would make the next good
-    /// render a paid "change". Record nothing.
-    WentThin,
+    /// A render too thin to describe, where the site had content before or
+    /// has no fingerprint yet. Far more often a render that caught the page
+    /// before its content arrived than a site that emptied itself, and
+    /// recording it would make the next good render a paid "change". Record
+    /// nothing.
+    ThinRender,
     /// The only verdict that may spend tokens.
     Changed,
 }
@@ -4932,12 +4945,12 @@ enum ContentVerdict {
 /// the sweep is first enabled, every site again whenever the schedule file is
 /// lost, and every new entry the day after it was described.
 fn content_verdict(prev: Option<ThinPrint>, fresh: ThinPrint) -> ContentVerdict {
+    let thin = fresh.visible < MIN_DESCRIBABLE_CHARS;
     match prev {
+        None if thin => ContentVerdict::ThinRender,
         None => ContentVerdict::Baseline,
         Some(p) if p == fresh => ContentVerdict::Unchanged,
-        Some(p) if p.visible >= MIN_DESCRIBABLE_CHARS && fresh.visible < MIN_DESCRIBABLE_CHARS => {
-            ContentVerdict::WentThin
-        }
+        Some(p) if thin && p.visible >= MIN_DESCRIBABLE_CHARS => ContentVerdict::ThinRender,
         Some(_) => ContentVerdict::Changed,
     }
 }
@@ -4972,6 +4985,17 @@ fn select_due<'a>(
 /// restore them when the outage ends.
 fn looks_like_outage(failed: usize, attempted: usize) -> bool {
     attempted >= 4 && failed * 2 > attempted
+}
+
+/// What one outage takes down together: every site of one app (its container
+/// can be down while the rest of the network is fine), or the plain contract
+/// sites. Judged per group as well as overall, because one app's outage is a
+/// minority of the index and would pass the overall check.
+fn outage_group(locator: &str) -> &str {
+    locator
+        .strip_prefix("app:")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("freenet")
 }
 
 /// One pass of the daily re-verification sweep. See the section comment above
@@ -5047,7 +5071,6 @@ fn run_recheck_pass(
     }
 
     let mut checked = 0usize;
-    let mut failed = 0usize;
     let mut baselined = 0usize;
     let mut unchanged = 0usize;
     let mut corrected = 0usize;
@@ -5060,6 +5083,9 @@ fn run_recheck_pass(
     // Stamped after the loop, once the pass can tell an outage of its own from
     // sites that are really gone. See `looks_like_outage`.
     let mut to_stamp: Vec<&LiveEntry> = Vec::new();
+    let mut failures: Vec<&LiveEntry> = Vec::new();
+    // Per outage group: (failed, attempted).
+    let mut groups: HashMap<&str, (usize, usize)> = HashMap::new();
 
     for e in due {
         // Persist what the previous subject settled before starting a render
@@ -5113,7 +5139,10 @@ fn run_recheck_pass(
                     inconclusive += 1;
                 } else {
                     eprintln!("  recheck: {} unreachable ({err:#})", e.subject_id);
-                    failed += 1;
+                    failures.push(e);
+                    let g = groups.entry(outage_group(&e.locator)).or_default();
+                    g.0 += 1;
+                    g.1 += 1;
                     // Already on record from an earlier pass: stamping it again
                     // would mint a signed version every day the site stays down.
                     if schedule.record_unreachable(&e.subject_id, now)
@@ -5135,7 +5164,23 @@ fn run_recheck_pass(
             inconclusive += 1;
             continue;
         }
-        checked += 1;
+        // The probe that arms `fetch_site`'s placeholder screen runs on the
+        // app's first site of the pass. If it failed, nothing was screened:
+        // a placeholder or a neighbour's page would read as this site.
+        if let Some((slug, _)) = registry.app_of(&e.locator) {
+            if !baselines.screened(&slug) {
+                eprintln!(
+                    "  recheck: {} inconclusive (app `{slug}` placeholder screen \
+                     unavailable this pass) — nothing recorded",
+                    e.subject_id
+                );
+                schedule.reschedule(&e.subject_id, now);
+                inconclusive += 1;
+                continue;
+            }
+        }
+        // It answered: a success for the outage gate, whatever the content.
+        groups.entry(outage_group(&e.locator)).or_default().1 += 1;
         // Same widened view `index_page` classifies from, so a re-checked
         // resource is judged by the identical rule a freshly-discovered one is.
         let body = page.text_for_classification();
@@ -5147,6 +5192,7 @@ fn run_recheck_pass(
         let restore = e.verified_status.as_deref() == Some(UNREACHABLE_STATUS);
         match content_verdict(schedule.last_hash(&e.subject_id), print) {
             ContentVerdict::Baseline | ContentVerdict::Unchanged => {
+                checked += 1;
                 if schedule.last_hash(&e.subject_id).is_none() {
                     baselined += 1;
                 } else {
@@ -5158,10 +5204,10 @@ fn run_recheck_pass(
                 }
                 continue;
             }
-            ContentVerdict::WentThin => {
+            ContentVerdict::ThinRender => {
                 eprintln!(
-                    "  recheck: {} rendered thin ({visible} chars) after having content — \
-                     treating as a bad render, nothing recorded",
+                    "  recheck: {} rendered thin ({visible} chars) with no thin \
+                     fingerprint to match — treating as a bad render, nothing recorded",
                     e.subject_id
                 );
                 schedule.reschedule(&e.subject_id, now);
@@ -5170,11 +5216,13 @@ fn run_recheck_pass(
             }
             ContentVerdict::Changed => {}
         }
+        checked += 1;
         // Content differs from the last check. Too thin to safely classify at
-        // all (and it was thin before, or `WentThin` would have caught it) is
+        // all (and it was thin before, or `ThinRender` would have caught it) is
         // worth a curator's look rather than a silent LLM guess on ~nothing.
+        // Nothing was spent, so the change is consumed only once the flag is on
+        // record; otherwise it stays pending and is retried.
         if visible < MIN_DESCRIBABLE_CHARS {
-            schedule.record_checked(&e.subject_id, print, now);
             if decisions.record(
                 &e.locator,
                 Outcome::FlaggedOnRecheck,
@@ -5186,19 +5234,44 @@ fn run_recheck_pass(
                      — flagging for review",
                     e.subject_id
                 );
+                schedule.record_checked(&e.subject_id, print, now);
                 flagged += 1;
+            } else {
+                schedule.reschedule(&e.subject_id, now);
             }
             continue;
         }
+        // No key, or no budget: the fingerprint is NOT recorded, so the change
+        // is still pending and the next pass sees it again. Rescheduled all the
+        // same, so a backlog of changes waiting for headroom cannot hold the
+        // oldest-due slots against sites that have not been checked at all.
         let Some(k) = key.as_deref() else {
+            schedule.reschedule(&e.subject_id, now);
             skipped_no_key += 1;
             continue;
         };
-        // Same budget the ordinary crawl uses. A denial here behaves exactly
-        // like a denial there: the entry is left alone (NOT advanced) so it is
-        // simply retried on a later pass once headroom returns, rather than
-        // silently reclassified for free.
+        // Confirm before paying: render again and require the same fingerprint.
+        // A page that flaps between two texts (a loading shell on one render,
+        // the content on the next) would otherwise buy a description, and a
+        // signed version, on every flip. This costs one render, and only for a
+        // site that already looks changed.
+        let confirmed = fetch_site(cli, &client, &gw, &e.locator, &registry, &mut baselines)
+            .ok()
+            .filter(|p| fetch_inconclusive(p).is_none())
+            .map(|p| content_print(&p.text_for_classification()));
+        if confirmed != Some(print) {
+            eprintln!(
+                "  recheck: {} inconclusive (changed, but a second render did not \
+                 match) — nothing recorded",
+                e.subject_id
+            );
+            schedule.reschedule(&e.subject_id, now);
+            inconclusive += 1;
+            continue;
+        }
+        // Same budget the ordinary crawl uses.
         if budget.try_take(&e.locator).is_err() {
+            schedule.reschedule(&e.subject_id, now);
             skipped_no_budget += 1;
             continue;
         }
@@ -5220,6 +5293,7 @@ fn run_recheck_pass(
                 );
                 if billed {
                     schedule.record_checked(&e.subject_id, print, now);
+                    schedule.save();
                     if decisions.record(
                         &e.locator,
                         Outcome::FlaggedOnRecheck,
@@ -5235,7 +5309,11 @@ fn run_recheck_pass(
         let admission = desc.assessment.as_ref().map(Assessment::admit);
         match admission {
             Some(Admission::Admit) | None => {
+                // Persisted BEFORE the publish: a pass killed after the write
+                // would otherwise see the old fingerprint next time, and pay and
+                // publish the same change again.
                 schedule.record_checked(&e.subject_id, print, now);
+                schedule.save();
                 match recheck_update(cli, &e.subject_id, e.version, "live", Some(&desc)) {
                     Ok(()) => {
                         corrected += 1;
@@ -5280,6 +5358,7 @@ fn run_recheck_pass(
                 // recorded even if the flag could not be: otherwise the
                 // same text is bought again tomorrow.
                 schedule.record_checked(&e.subject_id, print, now);
+                schedule.save();
                 if decisions.record(
                     &e.locator,
                     Outcome::FlaggedOnRecheck,
@@ -5302,24 +5381,38 @@ fn run_recheck_pass(
         }
     }
 
-    // Unreachable stamps, unless this pass looks like an outage of our own.
-    // Withheld stamps are not lost: the strikes stand, so the next normal pass
-    // stamps whatever is still down.
-    if looks_like_outage(failed, checked + failed) {
-        if !to_stamp.is_empty() {
-            eprintln!(
-                "warn: recheck: {failed} of {} fetches failed, which looks like an \
-                 outage here rather than sites going away — not stamping {} entries \
-                 unreachable this pass",
-                checked + failed,
-                to_stamp.len()
-            );
+    // Unreachable stamps, unless this pass looks like an outage of our own:
+    // across the whole pass, or within the stamped site's own group (one app
+    // down while the rest of the network answers). Withheld stamps are not
+    // lost for a site that is really gone: it fails again on later passes.
+    let failed = failures.len();
+    let pass_outage = looks_like_outage(failed, checked + failed);
+    let in_outage = |e: &LiveEntry| {
+        pass_outage
+            || groups
+                .get(outage_group(&e.locator))
+                .is_some_and(|&(f, a)| looks_like_outage(f, a))
+    };
+    // An outage day is no evidence about any one site: take back the strike
+    // each such failure earned, or a site that failed through it would be
+    // stamped on its first ordinary miss afterwards.
+    for e in &failures {
+        if in_outage(e) {
+            schedule.forgive_strike(&e.subject_id);
         }
-    } else {
-        for e in to_stamp {
-            if recheck_update(cli, &e.subject_id, e.version, UNREACHABLE_STATUS, None).is_ok() {
-                unreachable_marked += 1;
-            }
+    }
+    let (withheld, to_stamp): (Vec<&LiveEntry>, Vec<&LiveEntry>) =
+        to_stamp.into_iter().partition(|e| in_outage(e));
+    if !withheld.is_empty() {
+        eprintln!(
+            "warn: recheck: not stamping {} entries unreachable — their failures look \
+             like an outage here (or of their app), not sites going away",
+            withheld.len()
+        );
+    }
+    for e in to_stamp {
+        if recheck_update(cli, &e.subject_id, e.version, UNREACHABLE_STATUS, None).is_ok() {
+            unreachable_marked += 1;
         }
     }
 
@@ -6339,6 +6432,13 @@ impl AppBaselines {
             Some(Some(baseline)) => normalise_text(text) == *baseline,
             _ => false,
         }
+    }
+
+    /// Whether `is_placeholder` could actually screen pages of `slug` this run.
+    /// False before the first probe and after a failed one: then a placeholder
+    /// and another site's content both pass as the site's own.
+    fn screened(&self, slug: &str) -> bool {
+        matches!(self.by_slug.get(slug), Some(Some(_)))
     }
 }
 
@@ -11894,12 +11994,29 @@ mod tests {
         let arms = &pass[verdict..at("ContentVerdict::Changed => {}")];
         for arm in [
             "ContentVerdict::Baseline | ContentVerdict::Unchanged => {",
-            "ContentVerdict::WentThin => {",
+            "ContentVerdict::ThinRender => {",
         ] {
             let body = &arms[arms.find(arm).expect(arm)..];
             let body = &body[..body.find("\n            }").unwrap()];
             assert!(body.contains("continue;"), "{arm} must not reach the model");
         }
+        // Confirmed by a second render, and metered, before the model; a
+        // failure records the fingerprint only when the call was billed.
+        assert!(at("let confirmed = fetch_site(") < at("budget.try_take("));
+        assert!(at("budget.try_take(") < model);
+        assert!(pass[model..].contains("if billed {"));
+        // An app site whose placeholder screen is not armed is not compared.
+        assert!(at("!baselines.screened(&slug)") < verdict);
+        // Stamps are deferred past the loop and gated on the outage check, and
+        // an entry already stamped is not queued again.
+        assert!(pass.contains("&& e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)"));
+        let gate = at("to_stamp.into_iter().partition(|e| in_outage(e))");
+        let stamp = at("UNREACHABLE_STATUS, None)");
+        assert!(
+            gate < stamp,
+            "the unreachable stamp must sit behind the outage gate"
+        );
+        assert_eq!(pass.matches("UNREACHABLE_STATUS, None)").count(), 1);
         // Once billed, every outcome records the fingerprint: count the
         // record_checked calls after the model call against its outcome arms
         // (failed call, admitted, refused).
@@ -12095,7 +12212,14 @@ mod tests {
             visible: 3,
             hash: 3,
         };
-        assert_eq!(content_verdict(Some(full), thin), ContentVerdict::WentThin);
+        assert_eq!(
+            content_verdict(Some(full), thin),
+            ContentVerdict::ThinRender
+        );
+        // A thin FIRST render is not a baseline either: the next good render
+        // would read as a paid change.
+        assert_eq!(content_verdict(None, thin), ContentVerdict::ThinRender);
+        assert_eq!(content_verdict(None, full), ContentVerdict::Baseline);
         // Thin before and thin now, but different: a real change (flagged).
         assert_eq!(
             content_verdict(Some(thin), thinner),
@@ -12103,6 +12227,23 @@ mod tests {
         );
         // Thin to full: a real change, worth describing.
         assert_eq!(content_verdict(Some(thin), full), ContentVerdict::Changed);
+    }
+
+    #[test]
+    fn an_app_is_its_own_outage_group() {
+        assert_eq!(outage_group("app:delta/AWPjDQdKey"), "delta");
+        assert_eq!(outage_group("app:river/R"), "river");
+        assert_eq!(outage_group("freenet:ABC/"), "freenet");
+    }
+
+    #[test]
+    fn an_unprobed_or_failed_app_screen_is_not_screened() {
+        let mut b = AppBaselines::default();
+        assert!(!b.screened("delta"), "never probed");
+        b.by_slug.insert("delta".into(), None);
+        assert!(!b.screened("delta"), "probe failed");
+        b.by_slug.insert("delta".into(), Some("placeholder".into()));
+        assert!(b.screened("delta"));
     }
 
     #[test]
@@ -12134,7 +12275,7 @@ mod tests {
         fs::write(
             f.path(),
             format!(
-                "sub1\t{}\t{}\t42:99\t{checked}\t0\n",
+                "sub1\t{}\t{}\tp2:42:99\t{checked}\t0\n",
                 checked + 28 * 86_400,
                 28 * 86_400
             ),
@@ -12170,6 +12311,15 @@ mod tests {
         assert!(
             s.record_unreachable("sub1", now),
             "the THIRD consecutive miss must trip the threshold"
+        );
+        // A miss forgiven (our outage) no longer counts toward the threshold.
+        s.forgive_strike("sub1");
+        assert!(s.record_unreachable("sub1", now), "back to the third");
+        s.forgive_strike("sub1");
+        s.forgive_strike("sub1");
+        assert!(
+            !s.record_unreachable("sub1", now),
+            "two forgiven: strike 2 of 3"
         );
     }
 
@@ -12232,7 +12382,9 @@ mod tests {
             Some(print)
         );
         // Corrupt input reads as absent, never as a wrong (silently trusted) value.
-        for corrupt in ["", "garbage", "1:", ":1", "1:2:3"] {
+        // An untagged (pre-`content_print`) fingerprint reads as absent too.
+        assert_eq!(decode_recheck_hash("123:456"), None);
+        for corrupt in ["", "-", "garbage", "p2:1:", "p2::1", "p2:1:2:3", "1:2:3"] {
             assert_eq!(
                 decode_recheck_hash(corrupt),
                 None,
