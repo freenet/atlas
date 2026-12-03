@@ -1293,6 +1293,15 @@ impl<'a> Budget<'a> {
         }
     }
 
+    /// Whether `try_take(loc)` would be granted, reserving nothing. Same checks
+    /// in the same order, so a caller can skip costly work (a render) that only
+    /// leads to a refused reservation.
+    fn would_take(&self, loc: &str) -> bool {
+        !self.exhausted()
+            && !self.ledger.broken
+            && self.host_used.get(&host_bucket(loc)).copied().unwrap_or(0) < self.per_host_max
+    }
+
     /// Reserve one billed attempt for `loc`, charging the worst-case cost to the
     /// ledger and one attempt to `loc`'s host share.
     ///
@@ -4638,6 +4647,12 @@ struct RecheckEntry {
     next_check_due: u64,
     current_interval_secs: u64,
     last_content_hash: Option<ThinPrint>,
+    /// Whether the published description reflects `last_content_hash`: false
+    /// when a change was consumed without a correction landing (the model
+    /// refused the page, or the publish failed). Only a described, unchanged
+    /// site may be restored to `live`, which means "still describable as
+    /// listed".
+    described: bool,
     last_checked_at: u64,
     consecutive_unreachable: u32,
 }
@@ -4655,13 +4670,23 @@ struct RecheckSchedule {
     dirty: bool,
 }
 
-/// The `last_content_hash` column: `-` when absent, else `<visible>:<hash>`.
+/// The `last_content_hash` column: `-` when absent, else
+/// `<tag><visible>:<hash>`, the tag also saying whether it is described.
 /// Mirrors `ThinStreak::encode`'s reasoning: one column rather than two, so a
 /// future change to what is fingerprinted does not shift every column after it.
-fn encode_recheck_hash(h: Option<ThinPrint>) -> String {
+fn encode_recheck_hash(h: Option<ThinPrint>, described: bool) -> String {
     match h {
         None => "-".to_string(),
-        Some(p) => format!("{RECHECK_PRINT_TAG}{}:{}", p.visible, p.hash),
+        Some(p) => format!(
+            "{}{}:{}",
+            if described {
+                RECHECK_PRINT_TAG
+            } else {
+                RECHECK_PRINT_TAG_UNDESCRIBED
+            },
+            p.visible,
+            p.hash
+        ),
     }
 }
 
@@ -4670,17 +4695,22 @@ fn encode_recheck_hash(h: Option<ThinPrint>) -> String {
 /// text and can never match a current one, so it reads as absent: a free
 /// re-baseline, rather than a paid "change" for every long site.
 const RECHECK_PRINT_TAG: &str = "p2:";
+/// The same, for a fingerprint the published description does not reflect.
+const RECHECK_PRINT_TAG_UNDESCRIBED: &str = "p2u:";
 
 /// Parse the hash column. Anything unrecognised reads as ABSENT — a corrupt
 /// value here only costs one extra reclassification on the next differing
 /// check, never a wrong decision, so failing open is the safe direction
 /// (mirrors `ThinStreak::decode`'s own reasoning).
-fn decode_recheck_hash(s: &str) -> Option<ThinPrint> {
-    let s = s.strip_prefix(RECHECK_PRINT_TAG)?;
+fn decode_recheck_hash(s: &str) -> Option<(ThinPrint, bool)> {
+    let (s, described) = match s.strip_prefix(RECHECK_PRINT_TAG) {
+        Some(rest) => (rest, true),
+        None => (s.strip_prefix(RECHECK_PRINT_TAG_UNDESCRIBED)?, false),
+    };
     let mut f = s.splitn(2, ':');
     let visible: usize = f.next()?.parse().ok()?;
     let hash: u64 = f.next()?.parse().ok()?;
-    Some(ThinPrint { visible, hash })
+    Some((ThinPrint { visible, hash }, described))
 }
 
 impl RecheckSchedule {
@@ -4722,6 +4752,7 @@ impl RecheckSchedule {
                 else {
                     continue;
                 };
+                let decoded = decode_recheck_hash(hash);
                 entries.insert(
                     subject.to_string(),
                     RecheckEntry {
@@ -4731,7 +4762,8 @@ impl RecheckSchedule {
                         next_check_due: next_check_due
                             .min(last_checked_at.saturating_add(RECHECK_INTERVAL_SECS)),
                         current_interval_secs,
-                        last_content_hash: decode_recheck_hash(hash),
+                        last_content_hash: decoded.map(|(p, _)| p),
+                        described: decoded.is_some_and(|(_, d)| d),
                         last_checked_at,
                         consecutive_unreachable,
                     },
@@ -4760,7 +4792,7 @@ impl RecheckSchedule {
                     "{subject}\t{}\t{}\t{}\t{}\t{}\n",
                     e.next_check_due,
                     e.current_interval_secs,
-                    encode_recheck_hash(e.last_content_hash),
+                    encode_recheck_hash(e.last_content_hash, e.described),
                     e.last_checked_at,
                     e.consecutive_unreachable
                 )
@@ -4807,6 +4839,7 @@ impl RecheckSchedule {
                 next_check_due: now,
                 current_interval_secs: RECHECK_INTERVAL_SECS,
                 last_content_hash: None,
+                described: false,
                 last_checked_at: now,
                 consecutive_unreachable: 0,
             },
@@ -4835,8 +4868,25 @@ impl RecheckSchedule {
     /// SUCCESSFUL fetch proves the resource is reachable regardless of any
     /// earlier misses.
     fn record_checked(&mut self, subject: &str, hash: ThinPrint, now: u64) {
+        self.record(subject, hash, true, now);
+    }
+
+    /// A change consumed WITHOUT a correction landing: recorded so it is not
+    /// paid for again, but marked so the published description is not taken
+    /// to reflect it.
+    fn record_undescribed(&mut self, subject: &str, hash: ThinPrint, now: u64) {
+        self.record(subject, hash, false, now);
+    }
+
+    /// Whether the published description reflects the recorded fingerprint.
+    fn described(&self, subject: &str) -> bool {
+        self.entries.get(subject).is_some_and(|e| e.described)
+    }
+
+    fn record(&mut self, subject: &str, hash: ThinPrint, described: bool, now: u64) {
         if let Some(e) = self.entries.get_mut(subject) {
             e.last_content_hash = Some(hash);
+            e.described = described;
             e.consecutive_unreachable = 0;
             e.current_interval_secs = RECHECK_INTERVAL_SECS;
             e.next_check_due = now.saturating_add(RECHECK_INTERVAL_SECS);
@@ -5189,8 +5239,9 @@ fn run_recheck_pass(
         checked += 1;
         // `live` means "fetched, and still describable as listed", not merely
         // reachable. So an "unreachable" stamp is lifted only where that is
-        // true: unchanged content below, or a correction (which writes `live`
-        // itself). A site that came back changed keeps its stamp until then.
+        // true: unchanged content the published description reflects, or a
+        // correction (which writes `live` itself). A site that came back
+        // changed, or whose change could not be described, keeps its stamp.
         let stamped = e.verified_status.as_deref() == Some(UNREACHABLE_STATUS);
         // Same widened view `index_page` classifies from, so a re-checked
         // resource is judged by the identical rule a freshly-discovered one is.
@@ -5198,14 +5249,19 @@ fn run_recheck_pass(
         let print = content_print(&body);
         let visible = print.visible;
         match content_verdict(schedule.last_hash(&e.subject_id), print) {
-            ContentVerdict::Baseline | ContentVerdict::Unchanged => {
-                if schedule.last_hash(&e.subject_id).is_none() {
-                    baselined += 1;
-                } else {
-                    unchanged += 1;
-                }
+            ContentVerdict::Baseline => {
+                // Taken as described (the published text is all there is to go
+                // on), but not proof enough to lift a stamp: the site may have
+                // changed while it was down.
+                baselined += 1;
                 schedule.record_checked(&e.subject_id, print, now);
-                if stamped {
+                continue;
+            }
+            ContentVerdict::Unchanged => {
+                unchanged += 1;
+                let described = schedule.described(&e.subject_id);
+                schedule.record(&e.subject_id, print, described, now);
+                if stamped && described {
                     match recheck_update(cli, &e.subject_id, e.version, "live", None) {
                         Ok(()) => restored += 1,
                         Err(err) => eprintln!(
@@ -5238,9 +5294,9 @@ fn run_recheck_pass(
             skipped_no_key += 1;
             continue;
         };
-        // No headroom: skip before the confirming render, so an exhausted
-        // budget does not also cost that render.
-        if budget.exhausted() {
+        // No headroom: skip before the confirming render, so a refused
+        // reservation does not also cost that render.
+        if !budget.would_take(&e.locator) {
             schedule.reschedule(&e.subject_id, now);
             skipped_no_budget += 1;
             continue;
@@ -5293,7 +5349,7 @@ fn run_recheck_pass(
                     llm_unavailable = true;
                     schedule.reschedule(&e.subject_id, now);
                 } else {
-                    schedule.record_checked(&e.subject_id, print, now);
+                    schedule.record_undescribed(&e.subject_id, print, now);
                     schedule.save();
                     if decisions.record(
                         &e.locator,
@@ -5331,6 +5387,7 @@ fn run_recheck_pass(
                              flagging for review",
                             e.subject_id
                         );
+                        schedule.record_undescribed(&e.subject_id, print, now);
                         if decisions.record(
                             &e.locator,
                             Outcome::FlaggedOnRecheck,
@@ -5361,7 +5418,7 @@ fn run_recheck_pass(
                 // The model call is paid for, so the fingerprint is
                 // recorded even if the flag could not be: otherwise the
                 // same text is bought again tomorrow.
-                schedule.record_checked(&e.subject_id, print, now);
+                schedule.record_undescribed(&e.subject_id, print, now);
                 schedule.save();
                 if decisions.record(
                     &e.locator,
@@ -6259,7 +6316,8 @@ impl std::error::Error for OpenAiStatus {}
 
 /// Whether a failed description is about the page TEXT, so retrying the same
 /// text would fail the same way and the change may be consumed: OpenAI refused
-/// the request as given (400, 422), or answered and its output did not parse.
+/// the input itself (400/422 with a code in `TEXT_ERROR_CODES`), or answered
+/// and its output did not parse.
 ///
 /// Everything else keeps the change pending: no answer, a rate limit or quota,
 /// a server error, and anything about our own setup (a revoked key, 401/403; a
@@ -6272,12 +6330,30 @@ impl std::error::Error for OpenAiStatus {}
 /// sends, so a request that never left the machine still looks billed.
 fn llm_failure_is_about_the_text(e: &anyhow::Error) -> bool {
     if let Some(s) = e.chain().find_map(|c| c.downcast_ref::<OpenAiStatus>()) {
-        return s.status == reqwest::StatusCode::BAD_REQUEST
-            || s.status == reqwest::StatusCode::UNPROCESSABLE_ENTITY;
+        // A 400 is also how OpenAI reports OUR mistakes (a parameter the
+        // configured model does not take, a billing limit), so the status
+        // alone is not enough: only an error code that names the input itself.
+        let code = serde_json::from_str::<serde_json::Value>(&s.body)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
+        return matches!(
+            s.status,
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        ) && code.is_some_and(|c| TEXT_ERROR_CODES.contains(&c.as_str()));
     }
     !e.chain()
         .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
 }
+
+/// OpenAI error codes that are about the request's TEXT, so the same page would
+/// be refused the same way tomorrow. Any other code, or none, is treated as a
+/// problem on our side and keeps the change pending.
+const TEXT_ERROR_CODES: &[&str] = &[
+    "content_policy_violation",
+    "context_length_exceeded",
+    "string_above_max_length",
+    "invalid_prompt",
+];
 
 /// True if this error is a DETERMINISTIC refusal, so retrying it cannot help and
 /// charging it an attempt would eventually blacklist a page for good.
@@ -12052,7 +12128,8 @@ mod tests {
         // Every arm but `Changed` leaves the iteration.
         let arms = &pass[verdict..at("ContentVerdict::Changed => {}")];
         for arm in [
-            "ContentVerdict::Baseline | ContentVerdict::Unchanged => {",
+            "ContentVerdict::Baseline => {",
+            "ContentVerdict::Unchanged => {",
             "ContentVerdict::ThinRender => {",
         ] {
             let body = &arms[arms.find(arm).expect(arm)..];
@@ -12063,7 +12140,7 @@ mod tests {
         // failed call consumes the change only when the failure would repeat.
         // Headroom checked before the confirming render; the reservation taken
         // only after it agrees.
-        assert!(at("if budget.exhausted() {") < at("let confirmed = fetch_site("));
+        assert!(at("if !budget.would_take(&e.locator) {") < at("let confirmed = fetch_site("));
         assert!(at("if confirmed != Some(print) {") < at("budget.try_take("));
         assert!(at("budget.try_take(") < model);
         assert!(pass[model..].contains("if !llm_failure_is_about_the_text(&err) {"));
@@ -12080,8 +12157,17 @@ mod tests {
         assert_eq!(pass.matches("UNREACHABLE_STATUS, None)").count(), 1);
         assert!(pass.contains("&& e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)"));
         // Every outcome of the model call that would repeat records the
-        // fingerprint: a deterministic failure, admitted, refused.
-        assert_eq!(pass[model..].matches("schedule.record_checked(").count(), 3);
+        // fingerprint: admitted (described), and a deterministic failure, a
+        // failed publish and a refusal (undescribed).
+        assert_eq!(pass[model..].matches("schedule.record_checked(").count(), 1);
+        assert_eq!(
+            pass[model..]
+                .matches("schedule.record_undescribed(")
+                .count(),
+            3
+        );
+        // Only described, unchanged content lifts a stamp.
+        assert!(pass.contains("if stamped && described {"));
     }
 
     fn page(rendered: bool, truncated: bool, extra: usize) -> Page {
@@ -12304,9 +12390,37 @@ mod tests {
             }
             .into()
         };
-        assert!(llm_failure_is_about_the_text(&status(400)));
-        assert!(llm_failure_is_about_the_text(&status(422)));
-        for pending in [401, 403, 404, 408, 413, 429, 500, 503] {
+        let coded = |code: u16, error_code: &str| -> anyhow::Error {
+            OpenAiStatus {
+                status: reqwest::StatusCode::from_u16(code).unwrap(),
+                body: format!(r#"{{"error":{{"code":"{error_code}"}}}}"#),
+            }
+            .into()
+        };
+        assert!(llm_failure_is_about_the_text(&coded(
+            400,
+            "content_policy_violation"
+        )));
+        assert!(llm_failure_is_about_the_text(&coded(
+            400,
+            "context_length_exceeded"
+        )));
+        // A 400 about our setup, or with no code, keeps the change.
+        assert!(!llm_failure_is_about_the_text(&coded(
+            400,
+            "unsupported_parameter"
+        )));
+        assert!(!llm_failure_is_about_the_text(&coded(
+            400,
+            "billing_hard_limit_reached"
+        )));
+        assert!(!llm_failure_is_about_the_text(&status(400)));
+        // A text code on a status that is not about the request does not count.
+        assert!(!llm_failure_is_about_the_text(&coded(
+            500,
+            "content_policy_violation"
+        )));
+        for pending in [401, 403, 404, 408, 413, 422, 429, 500, 503] {
             assert!(
                 !llm_failure_is_about_the_text(&status(pending)),
                 "{pending} must leave the change pending"
@@ -12476,15 +12590,17 @@ mod tests {
 
     #[test]
     fn recheck_hash_encoding_round_trips() {
-        assert_eq!(decode_recheck_hash(&encode_recheck_hash(None)), None);
+        assert_eq!(decode_recheck_hash(&encode_recheck_hash(None, true)), None);
         let print = ThinPrint {
             visible: 123,
             hash: 456,
         };
-        assert_eq!(
-            decode_recheck_hash(&encode_recheck_hash(Some(print))),
-            Some(print)
-        );
+        for described in [true, false] {
+            assert_eq!(
+                decode_recheck_hash(&encode_recheck_hash(Some(print), described)),
+                Some((print, described))
+            );
+        }
         // Corrupt input reads as absent, never as a wrong (silently trusted) value.
         // An untagged (pre-`content_print`) fingerprint reads as absent too.
         assert_eq!(decode_recheck_hash("123:456"), None);
@@ -13369,6 +13485,34 @@ mod tests {
             host_bucket(&format!("freenet:{ID}")),
             format!("freenet:{ID}")
         );
+    }
+
+    /// `would_take` answers exactly what `try_take` would, so the recheck can
+    /// skip its confirming render for a reservation that would be refused.
+    #[test]
+    fn would_take_predicts_try_take() {
+        let f = TmpFile::new("would-take");
+        let mut ledger = SpendLedger::load(f.path(), now_secs());
+        // Run cap 3, host share 2.
+        let mut b = call_budget(&mut ledger, 3, 1000, 2);
+        let host = fid(1);
+        let other = fid(2);
+        for loc in [
+            format!("freenet:{host}/a"),
+            format!("freenet:{host}/b"),
+            format!("freenet:{host}/c"),
+            format!("freenet:{other}/a"),
+            format!("freenet:{other}/b"),
+        ] {
+            let predicted = b.would_take(&loc);
+            let granted = b.try_take(&loc).is_ok();
+            assert_eq!(predicted, granted, "{loc}");
+            if granted {
+                b.settle(None);
+            }
+        }
+        // Host share refused the third from `host`; the run cap the last.
+        assert_eq!(b.attempts, 3);
     }
 
     #[test]
