@@ -4932,8 +4932,8 @@ enum ContentVerdict {
     /// Nothing recorded yet: record this one, and call no model.
     Baseline,
     Unchanged,
-    /// A render too thin to describe, where the site had content before or
-    /// has no fingerprint yet. Far more often a render that caught the page
+    /// A render too thin to describe that does not exactly match the recorded
+    /// fingerprint (or there is none). So `Changed` is always describable. Far more often a render that caught the page
     /// before its content arrived than a site that emptied itself, and
     /// recording it would make the next good render a paid "change". Record
     /// nothing.
@@ -4951,12 +4951,10 @@ enum ContentVerdict {
 /// the sweep is first enabled, every site again whenever the schedule file is
 /// lost, and every new entry the day after it was described.
 fn content_verdict(prev: Option<ThinPrint>, fresh: ThinPrint) -> ContentVerdict {
-    let thin = fresh.visible < MIN_DESCRIBABLE_CHARS;
     match prev {
-        None if thin => ContentVerdict::ThinRender,
-        None => ContentVerdict::Baseline,
         Some(p) if p == fresh => ContentVerdict::Unchanged,
-        Some(p) if thin && p.visible >= MIN_DESCRIBABLE_CHARS => ContentVerdict::ThinRender,
+        _ if fresh.visible < MIN_DESCRIBABLE_CHARS => ContentVerdict::ThinRender,
+        None => ContentVerdict::Baseline,
         Some(_) => ContentVerdict::Changed,
     }
 }
@@ -5086,6 +5084,10 @@ fn run_recheck_pass(
     let mut restored = 0usize;
     let mut skipped_no_key = 0usize;
     let mut skipped_no_budget = 0usize;
+    // Set by the first transient model failure: the rest of the pass leaves its
+    // changes pending rather than calling (and reserving budget for) a model
+    // that is not answering.
+    let mut llm_unavailable = false;
     // Misses become strikes (and stamps) after the loop, once the pass can tell
     // an outage of its own from sites that are really gone. See
     // `looks_like_outage`.
@@ -5185,23 +5187,11 @@ fn run_recheck_pass(
         groups.entry(outage_group(&e.locator)).or_default().1 += 1;
         schedule.answered(&e.subject_id);
         checked += 1;
-        // The version this subject's next write must name: `atlasctl update`
-        // mints `cur_version + 1`.
-        let mut version = e.version;
-        // A standing "unreachable" stamp is now wrong, whatever the content
-        // turns out to be.
-        if e.verified_status.as_deref() == Some(UNREACHABLE_STATUS) {
-            match recheck_update(cli, &e.subject_id, version, "live", None) {
-                Ok(()) => {
-                    version += 1;
-                    restored += 1;
-                }
-                Err(err) => eprintln!(
-                    "  recheck: {} answered but could not be restored to live ({err:#})",
-                    e.subject_id
-                ),
-            }
-        }
+        // `live` means "fetched, and still describable as listed", not merely
+        // reachable. So an "unreachable" stamp is lifted only where that is
+        // true: unchanged content below, or a correction (which writes `live`
+        // itself). A site that came back changed keeps its stamp until then.
+        let stamped = e.verified_status.as_deref() == Some(UNREACHABLE_STATUS);
         // Same widened view `index_page` classifies from, so a re-checked
         // resource is judged by the identical rule a freshly-discovered one is.
         let body = page.text_for_classification();
@@ -5215,6 +5205,16 @@ fn run_recheck_pass(
                     unchanged += 1;
                 }
                 schedule.record_checked(&e.subject_id, print, now);
+                if stamped {
+                    match recheck_update(cli, &e.subject_id, e.version, "live", None) {
+                        Ok(()) => restored += 1,
+                        Err(err) => eprintln!(
+                            "  recheck: {} answered unchanged but could not be restored \
+                             to live ({err:#})",
+                            e.subject_id
+                        ),
+                    }
+                }
                 continue;
             }
             ContentVerdict::ThinRender => {
@@ -5229,22 +5229,18 @@ fn run_recheck_pass(
             }
             ContentVerdict::Changed => {}
         }
-        // `Changed` is never thin: a thin render is `ThinRender` whatever came
-        // before (no fingerprint is ever recorded from a thin one), so what
-        // reaches the model is always describable.
-        debug_assert!(visible >= MIN_DESCRIBABLE_CHARS);
         // No key, or no budget: the fingerprint is NOT recorded, so the change
         // is still pending and the next pass sees it again. Rescheduled all the
         // same, so a backlog of changes waiting for headroom cannot hold the
         // oldest-due slots against sites that have not been checked at all.
-        let Some(k) = key.as_deref() else {
+        let Some(k) = key.as_deref().filter(|_| !llm_unavailable) else {
             schedule.reschedule(&e.subject_id, now);
             skipped_no_key += 1;
             continue;
         };
-        // Same budget the ordinary crawl uses. Taken before the confirming
-        // render below, so an exhausted budget does not also cost that render.
-        if budget.try_take(&e.locator).is_err() {
+        // No headroom: skip before the confirming render, so an exhausted
+        // budget does not also cost that render.
+        if budget.exhausted() {
             schedule.reschedule(&e.subject_id, now);
             skipped_no_budget += 1;
             continue;
@@ -5259,8 +5255,6 @@ fn run_recheck_pass(
             .filter(|p| fetch_inconclusive(p).is_none())
             .map(|p| content_print(&p.text_for_classification()));
         if confirmed != Some(print) {
-            // Nothing was called: release the reservation in full.
-            budget.settle(None);
             eprintln!(
                 "  recheck: {} inconclusive (changed, but a second render did not \
                  match) — nothing recorded",
@@ -5270,15 +5264,24 @@ fn run_recheck_pass(
             inconclusive += 1;
             continue;
         }
+        // Same budget the ordinary crawl uses, taken only for a confirmed
+        // change: a reservation counts against the daily call cap even when
+        // refunded, so one taken for a flapping page would cost every day.
+        if budget.try_take(&e.locator).is_err() {
+            schedule.reschedule(&e.subject_id, now);
+            skipped_no_budget += 1;
+            continue;
+        }
         let mut usage: Option<Usage> = None;
         let desc_result = describe_llm(&client, k, &model, &e.locator, &body, &mut usage);
         budget.settle(usage.map(|u| prices.cost(&u)));
         // From here on, an outcome that would repeat on the same text records
         // the fingerprint: a refused request, unparseable output, a rejected
         // update. Leaving the subject "changed" would buy it again every day;
-        // what was lost goes to the decision log for a curator instead. A
-        // transient failure (no answer, rate limit, server error) leaves the
-        // change pending, so a rename seen on a bad day is not lost.
+        // what was lost goes to the decision log for a curator instead. Any
+        // other failure leaves the change pending (see
+        // `llm_failure_is_about_the_text`), so a rename seen on a bad day, or
+        // while the key is broken, is not lost.
         let desc = match desc_result {
             Ok(d) => d,
             Err(err) => {
@@ -5286,7 +5289,8 @@ fn run_recheck_pass(
                     "  recheck: {} reclassification failed ({err:#})",
                     e.subject_id
                 );
-                if llm_failure_is_transient(&err) {
+                if !llm_failure_is_about_the_text(&err) {
+                    llm_unavailable = true;
                     schedule.reschedule(&e.subject_id, now);
                 } else {
                     schedule.record_checked(&e.subject_id, print, now);
@@ -5314,8 +5318,13 @@ fn run_recheck_pass(
                 // Known window: killed between this save and the publish, the
                 // change is consumed unpublished. Publishing first instead
                 // would pay for it twice; this order never does.
-                match recheck_update(cli, &e.subject_id, version, "live", Some(&desc)) {
-                    Ok(()) => corrected += 1,
+                match recheck_update(cli, &e.subject_id, e.version, "live", Some(&desc)) {
+                    Ok(()) => {
+                        corrected += 1;
+                        if stamped {
+                            restored += 1;
+                        }
+                    }
                     Err(err) => {
                         eprintln!(
                             "  recheck: {} correction did not publish ({err:#}) — \
@@ -5426,9 +5435,14 @@ fn run_recheck_pass(
         "recheck complete: {checked} checked / {baselined} baselined / {unchanged} \
          unchanged / {corrected} corrected / {flagged} flagged / {inconclusive} \
          inconclusive / {failed} failed / {unreachable_marked} marked unreachable / \
-         {restored} restored to live / {skipped_no_key} skipped (no key) / \
-         {skipped_no_budget} skipped (budget) — {} sites tracked",
-        live_ids.len()
+         {restored} restored to live / {skipped_no_key} skipped (no key or model \
+         unavailable) / {skipped_no_budget} skipped (budget) — {} sites tracked{}",
+        live_ids.len(),
+        if llm_unavailable {
+            " — the model stopped answering this pass; its changes are pending"
+        } else {
+            ""
+        }
     );
     Ok(())
 }
@@ -6243,20 +6257,26 @@ impl std::fmt::Display for OpenAiStatus {
 
 impl std::error::Error for OpenAiStatus {}
 
-/// Whether a failed description is worth retrying on the same text: the
-/// request never got an answer (connection, timeout, an unreadable body), or
-/// OpenAI turned it away for now (rate limit, server error). Anything else (a
-/// 4xx refusal, output that does not parse) would fail the same way again.
+/// Whether a failed description is about the page TEXT, so retrying the same
+/// text would fail the same way and the change may be consumed: OpenAI refused
+/// the request as given (400, 422), or answered and its output did not parse.
+///
+/// Everything else keeps the change pending: no answer, a rate limit or quota,
+/// a server error, and anything about our own setup (a revoked key, 401/403; a
+/// mistyped model, 404) or a body we could not read. Consuming a change on one
+/// of those loses it for good, which is how a rename goes missing. Misjudging
+/// in this direction costs at most one call a pass, because the pass stops
+/// calling the model after such a failure.
 ///
 /// Not "was it billed": `describe_llm` records an estimated usage before it
 /// sends, so a request that never left the machine still looks billed.
-fn llm_failure_is_transient(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| {
-        c.downcast_ref::<reqwest::Error>().is_some()
-            || c.downcast_ref::<OpenAiStatus>().is_some_and(|s| {
-                s.status == reqwest::StatusCode::TOO_MANY_REQUESTS || s.status.is_server_error()
-            })
-    })
+fn llm_failure_is_about_the_text(e: &anyhow::Error) -> bool {
+    if let Some(s) = e.chain().find_map(|c| c.downcast_ref::<OpenAiStatus>()) {
+        return s.status == reqwest::StatusCode::BAD_REQUEST
+            || s.status == reqwest::StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    !e.chain()
+        .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
 }
 
 /// True if this error is a DETERMINISTIC refusal, so retrying it cannot help and
@@ -11999,11 +12019,11 @@ mod tests {
         assert_eq!(
             content_verdict(
                 Some(ThinPrint {
-                    visible: 10,
+                    visible: 300,
                     hash: 1
                 }),
                 ThinPrint {
-                    visible: 11,
+                    visible: 301,
                     hash: 1
                 }
             ),
@@ -12041,12 +12061,12 @@ mod tests {
         }
         // Confirmed by a second render, and metered, before the model; a
         // failed call consumes the change only when the failure would repeat.
-        assert!(at("budget.try_take(") < at("let confirmed = fetch_site("));
-        assert!(at("let confirmed = fetch_site(") < model);
-        // A disagreeing confirmation releases the reservation it took.
-        let mismatch = &pass[at("if confirmed != Some(print) {")..model];
-        assert!(mismatch.contains("budget.settle(None);"));
-        assert!(pass[model..].contains("if llm_failure_is_transient(&err) {"));
+        // Headroom checked before the confirming render; the reservation taken
+        // only after it agrees.
+        assert!(at("if budget.exhausted() {") < at("let confirmed = fetch_site("));
+        assert!(at("if confirmed != Some(print) {") < at("budget.try_take("));
+        assert!(at("budget.try_take(") < model);
+        assert!(pass[model..].contains("if !llm_failure_is_about_the_text(&err) {"));
         // An app site whose placeholder screen is not armed is not compared.
         assert!(at("!baselines.screened(&slug)") < verdict);
         // Strikes and stamps happen only after the loop, behind the outage
@@ -12261,19 +12281,22 @@ mod tests {
         // would read as a paid change.
         assert_eq!(content_verdict(None, thin), ContentVerdict::ThinRender);
         assert_eq!(content_verdict(None, full), ContentVerdict::Baseline);
-        // Thin before and thin now, but different: a real change (flagged).
+        // Thin before and thin now, but different: still not describable, so
+        // never a change to pay for.
         assert_eq!(
             content_verdict(Some(thin), thinner),
-            ContentVerdict::Changed
+            ContentVerdict::ThinRender
         );
+        assert_eq!(content_verdict(Some(thin), thin), ContentVerdict::Unchanged);
         // Thin to full: a real change, worth describing.
         assert_eq!(content_verdict(Some(thin), full), ContentVerdict::Changed);
     }
 
-    /// No answer, a rate limit or a server error leaves a change pending; a
-    /// refusal or bad output would repeat, so it consumes it.
+    /// Only a refusal of the text itself, or output that does not parse,
+    /// consumes a change; anything about the connection, the quota or our own
+    /// setup keeps it pending.
     #[test]
-    fn only_a_failure_that_would_repeat_consumes_a_change() {
+    fn only_a_failure_about_the_text_consumes_a_change() {
         let status = |code: u16| -> anyhow::Error {
             OpenAiStatus {
                 status: reqwest::StatusCode::from_u16(code).unwrap(),
@@ -12281,17 +12304,24 @@ mod tests {
             }
             .into()
         };
-        assert!(llm_failure_is_transient(&status(429)));
-        assert!(llm_failure_is_transient(&status(500)));
-        assert!(llm_failure_is_transient(&status(503)));
-        assert!(!llm_failure_is_transient(&status(400)));
-        assert!(!llm_failure_is_transient(&status(401)));
-        assert!(!llm_failure_is_transient(&anyhow!(
+        assert!(llm_failure_is_about_the_text(&status(400)));
+        assert!(llm_failure_is_about_the_text(&status(422)));
+        for pending in [401, 403, 404, 408, 413, 429, 500, 503] {
+            assert!(
+                !llm_failure_is_about_the_text(&status(pending)),
+                "{pending} must leave the change pending"
+            );
+        }
+        assert!(llm_failure_is_about_the_text(&anyhow!(
             "no content in openai response"
         )));
         let parse = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
-        assert!(!llm_failure_is_transient(
+        assert!(llm_failure_is_about_the_text(
             &anyhow::Error::from(parse).context("llm json parse")
+        ));
+        // Wrapped in context, as `describe_llm`'s callers see it.
+        assert!(!llm_failure_is_about_the_text(
+            &status(401).context("describing")
         ));
         // Display is unchanged from the old `bail!`, which logs and the
         // decision log quote.
