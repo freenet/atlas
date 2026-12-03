@@ -459,14 +459,14 @@ struct Cli {
     /// cadence even when `--interval` is short.
     #[arg(long, default_value_t = 3600)]
     hub_interval: u64,
-    /// Run the self-scaling re-verification sweep once and exit, instead of the
+    /// Run the daily re-verification sweep once and exit, instead of the
     /// ordinary discovery/description crawl.
     ///
-    /// A SEPARATE pass from the hourly `--interval` loop, meant to be invoked on
-    /// its own (roughly daily) schedule: it walks the LIVE index (`atlasctl show
-    /// --json`), not the pending queue, re-fetching whatever a local backoff
-    /// schedule says is due and correcting or flagging drift. See
-    /// `run_recheck_pass`.
+    /// A SEPARATE pass from the hourly `--interval` loop, invoked once a day by
+    /// `atlas-recheck.timer`: it walks the LIVE index (`atlasctl show --json`),
+    /// not the pending queue, re-renders each crawler-described site, and calls
+    /// the model only for a site whose content changed since the last pass,
+    /// correcting or flagging it. See `run_recheck_pass`.
     #[arg(long)]
     recheck: bool,
     /// Discard the stored decision about a locator and queue it for a fresh
@@ -504,18 +504,21 @@ struct Cli {
     /// cannot happen, and this warns and asks for the `app:` spelling directly.
     #[arg(long = "forget", value_name = "LOCATOR", conflicts_with = "recheck")]
     forget: Vec<String>,
-    /// File tracking the re-verification sweep's per-subject backoff schedule
-    /// (default: <key_dir>/crawler-recheck.txt).
+    /// File tracking the re-verification sweep's per-subject schedule and last
+    /// content fingerprint (default: <key_dir>/crawler-recheck.txt).
     ///
-    /// Crawler-local bookkeeping, NEVER published to the signed contract: the
-    /// interval-doubling schedule is a scheduling optimization, not something a
-    /// visitor needs to see, and every write to a signed entry costs a version
-    /// bump and network propagation.
+    /// Crawler-local bookkeeping, NEVER published to the signed contract: it is
+    /// what tells an unchanged site from a changed one, not something a visitor
+    /// needs to see, and every write to a signed entry costs a version bump and
+    /// network propagation. Deleting it costs no tokens: every site is simply
+    /// baselined again on the next pass.
     #[arg(long)]
     recheck_state: Option<PathBuf>,
-    /// Safety valve on one `--recheck` pass: bounds LLM/network spend from a
-    /// single invocation regardless of how large the backlog past
-    /// `next_check_due` is.
+    /// Most sites one `--recheck` pass renders. Renders cost no tokens (LLM
+    /// spend is bounded by `--monthly-max` and only changed sites reach the
+    /// model), so this bounds the pass's run time. Keep it above the number of
+    /// live sites: past it, sites are checked less often than daily, and the
+    /// pass warns.
     #[arg(long, default_value_t = 200)]
     recheck_max: usize,
     /// File holding the duplicate-detection fingerprint of every locator this
@@ -835,9 +838,9 @@ impl Assessment {
         // entry and `atlasctl show`, and nothing else reads it today. Do NOT read
         // the two obvious consumers into that. The UI is deliberately blind to it
         // (`ui/src/main.rs` holds it constant in its fixtures precisely so a
-        // filter that started depending on it would be noticed), and recheck
-        // tiering cannot see it at all, because `RecheckTier::of` takes only the
-        // locator and `LiveEntry` carries no volatility field. Revisiting feeds more often is a REASONABLE thing to build on
+        // filter that started depending on it would be noticed), and the recheck
+        // sweep cannot see it at all: every entry is checked on the same daily
+        // cadence and `LiveEntry` carries no volatility field. Revisiting feeds more often is a REASONABLE thing to build on
         // this signal and is not built; see #66. The classifier's own accuracy on
         // this field is #65 (identity diluted by a volatile body).
         //
@@ -1288,6 +1291,15 @@ impl<'a> Budget<'a> {
         } else {
             "run or 24h attempt cap reached"
         }
+    }
+
+    /// Whether `try_take(loc)` would be granted, reserving nothing. Same checks
+    /// in the same order, so a caller can skip costly work (a render) that only
+    /// leads to a refused reservation.
+    fn would_take(&self, loc: &str) -> bool {
+        !self.exhausted()
+            && !self.ledger.broken
+            && self.host_used.get(&host_bucket(loc)).copied().unwrap_or(0) < self.per_host_max
     }
 
     /// Reserve one billed attempt for `loc`, charging the worst-case cost to the
@@ -2905,9 +2917,8 @@ fn main() -> Result<()> {
     // further below: this branch returns immediately, so the two never
     // coexist, and building it here keeps the recheck path fully self-
     // contained. An earlier version of this pass explicitly bypassed the
-    // budget, reasoning that population-derived ceilings kept it to "tens, not
-    // hundreds" of calls a day -- true for the RENDER count, but every one of
-    // those calls that finds changed content is a real, billed OpenAI request
+    // budget, reasoning that its render cadence kept LLM calls rare -- but
+    // every render that finds changed content is a real, billed OpenAI request
     // (up to the full per-call reservation), and nothing
     // stood between that and the API. `--monthly-max` is supposed to be the
     // hard money ceiling; a path that ignores it is not a detail, it is the
@@ -3713,39 +3724,32 @@ fn run_once(
 }
 
 // ============================================================================
-// Self-scaling re-verification sweep
+// Daily re-verification sweep
 // ============================================================================
 //
 // A SEPARATE pass from `run_once`'s hourly discovery/description crawl (see
-// `--recheck`), meant to run about once a day. It walks the LIVE index —
-// `atlasctl show --json`, never the pending queue — and re-fetches whatever a
-// local backoff schedule says is due, comparing the fresh content against what
-// is published and either correcting it, flagging it for a curator, or simply
-// noting "still the same" and backing off further.
+// `--recheck`), run once a day by `atlas-recheck.timer`. It walks the LIVE index
+// (`atlasctl show --json`, never the pending queue), re-renders every
+// crawler-described site that is due, and compares a fingerprint of the fresh
+// text with the one recorded last time. Rendering costs no tokens; only a
+// fingerprint that DIFFERS from a recorded one leads to an LLM call, which then
+// corrects the published title/snippet or flags the entry for a curator.
 //
 // The schedule itself (`RecheckSchedule`) is crawler-local bookkeeping, NEVER
-// published to the signed contract: the interval-doubling cadence is a
-// scheduling optimization, not something a visitor needs to see, and every
-// write to a signed entry costs a version bump and network propagation.
+// published to the signed contract: every write to a signed entry costs a
+// version bump and network propagation, so the sweep writes only on a real
+// change.
 
-/// Target aggregate daily re-checks for the STANDARD tier once the fixed
-/// 28-day ceiling starts stretching (see [`RecheckTier::ceiling_secs`]). At or
-/// below `28 * 20 = 560` standard entries the ceiling stays at the fixed
-/// floor; beyond that it stretches so aggregate daily re-check volume across
-/// the WHOLE standard population stays near this figure, rather than growing
-/// linearly with the index.
-const TARGET_DAILY_RENDERS_STANDARD: u64 = 20;
-
-/// Same idea, HIGH-DRIFT tier — its OWN budget, not shared with standard. A
-/// large low-risk static population must not crowd out checks on the smaller,
-/// more consequential high-risk population, which is exactly the category most
-/// likely to drift and most consequential if it does.
-const TARGET_DAILY_RENDERS_HIGHDRIFT: u64 = 10;
-
-const RECHECK_STANDARD_START_SECS: u64 = 3 * 86_400;
-const RECHECK_STANDARD_FLOOR_SECS: u64 = 28 * 86_400;
-const RECHECK_HIGHDRIFT_START_SECS: u64 = 86_400;
-const RECHECK_HIGHDRIFT_FLOOR_SECS: u64 = 7 * 86_400;
+/// How long after a check an entry is due again: just under a day, not exactly
+/// one. The timer fires daily with up to an hour of random delay, so an interval
+/// of exactly 24h would find a check made at 00:50 not yet due at 00:10 the next
+/// night and skip a day. Every entry is therefore checked on every daily firing.
+///
+/// This replaced an exponential backoff (3 days doubling to 28, stretched further
+/// as the index grew), under which a renamed site could stay listed under its old
+/// name for a month. Renders cost no tokens, and `--recheck-max` still bounds one
+/// pass, so a fixed daily cadence costs only render time.
+const RECHECK_INTERVAL_SECS: u64 = 20 * 3600;
 
 /// Consecutive unreachable checks before `--verified unreachable` is stamped.
 /// Mirrors [`THIN_VERDICT_RUNS`]'s precedent: ordinary transient unavailability
@@ -3754,70 +3758,35 @@ const RECHECK_HIGHDRIFT_FLOOR_SECS: u64 = 7 * 86_400;
 /// hiccuped" becomes "this is probably actually down".
 const RECHECK_UNREACHABLE_STRIKES: u32 = 3;
 
-/// Which backoff tier a live entry belongs to.
-///
-/// High-drift entries (app-hosted resources) are checked far more often on a far shorter ceiling than
-/// everything else, and out of their OWN population-derived budget (see
-/// `TARGET_DAILY_RENDERS_HIGHDRIFT`'s doc for why it must not share with
-/// standard).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RecheckTier {
-    Standard,
-    HighDrift,
-}
-
-impl RecheckTier {
-    /// `app:` locators drift because the app can republish anything behind the
-    /// same handle at any time.
-    fn of(locator: &str) -> Self {
-        if locator.starts_with("app:") {
-            Self::HighDrift
-        } else {
-            Self::Standard
-        }
-    }
-
-    fn start_secs(self) -> u64 {
-        match self {
-            Self::Standard => RECHECK_STANDARD_START_SECS,
-            Self::HighDrift => RECHECK_HIGHDRIFT_START_SECS,
-        }
-    }
-
-    fn floor_secs(self) -> u64 {
-        match self {
-            Self::Standard => RECHECK_STANDARD_FLOOR_SECS,
-            Self::HighDrift => RECHECK_HIGHDRIFT_FLOOR_SECS,
-        }
-    }
-
-    fn target_daily(self) -> u64 {
-        match self {
-            Self::Standard => TARGET_DAILY_RENDERS_STANDARD,
-            Self::HighDrift => TARGET_DAILY_RENDERS_HIGHDRIFT,
-        }
-    }
-
-    /// The population-derived ceiling: the fixed floor, or stretched so
-    /// aggregate daily volume across `population` entries of THIS tier stays
-    /// near `target_daily`. `population / target_daily` is a count of DAYS;
-    /// multiplying by 86 400 turns it into the ceiling in seconds.
-    fn ceiling_secs(self, population: usize) -> u64 {
-        let stretched_days = population as u64 / self.target_daily().max(1);
-        self.floor_secs().max(stretched_days.saturating_mul(86_400))
-    }
-}
+/// The `verified.status` value the sweep stamps on a resource it found gone.
+const UNREACHABLE_STATUS: &str = "unreachable";
 
 /// One row of `atlasctl show --json`, the fields the sweep needs.
 struct LiveEntry {
     subject_id: String,
     version: u64,
     locator: String,
+    /// `kind` as published (`Site`, `App`, `Room`), if present.
+    kind: Option<String>,
+    /// `verified.status` as published, if the entry has ever been verified.
+    verified_status: Option<String>,
     /// When the entry was minted. First seen is canonical for duplicates (#68).
     added_at: Option<u64>,
     /// `class.landing` is present and is not `general`.
     landing_not_general: bool,
     has_adult_sections: bool,
+}
+
+impl LiveEntry {
+    /// Whether the recheck sweep may re-describe this entry. Only crawler-
+    /// described `Site` entries: a `Room` is maintained by `atlasctl
+    /// room-refresh` from the room's own state, and an `App` entry is written by
+    /// hand. Both front a live chat UI whose text changes every day, so
+    /// rechecking them would call the LLM daily and replace curated text with an
+    /// LLM description of whatever messages happened to be on screen.
+    fn recheckable(&self) -> bool {
+        self.kind.as_deref() == Some("Site")
+    }
 }
 
 /// The reason logged when the entry's own live flags decided it, not the model.
@@ -4598,6 +4567,8 @@ fn parse_live_index(json: &[u8]) -> Result<Vec<LiveEntry>> {
                 subject_id: r["subject_id"].as_str()?.to_string(),
                 version: r["version"].as_u64()?,
                 locator: r["locator"].as_str()?.to_string(),
+                kind: r["kind"].as_str().map(str::to_string),
+                verified_status: r["verified"]["status"].as_str().map(str::to_string),
                 added_at: r["added_at"].as_u64(),
                 landing_not_general: r["class"]["landing"]
                     .as_str()
@@ -4676,6 +4647,12 @@ struct RecheckEntry {
     next_check_due: u64,
     current_interval_secs: u64,
     last_content_hash: Option<ThinPrint>,
+    /// Whether the published description reflects `last_content_hash`: false
+    /// when a change was consumed without a correction landing (the model
+    /// refused the page, or the publish failed). Only a described, unchanged
+    /// site may be restored to `live`, which means "still describable as
+    /// listed".
+    described: bool,
     last_checked_at: u64,
     consecutive_unreachable: u32,
 }
@@ -4693,28 +4670,47 @@ struct RecheckSchedule {
     dirty: bool,
 }
 
-/// The `last_content_hash` column: `-` when absent, else `<visible>:<hash>`.
+/// The `last_content_hash` column: `-` when absent, else
+/// `<tag><visible>:<hash>`, the tag also saying whether it is described.
 /// Mirrors `ThinStreak::encode`'s reasoning: one column rather than two, so a
 /// future change to what is fingerprinted does not shift every column after it.
-fn encode_recheck_hash(h: Option<ThinPrint>) -> String {
+fn encode_recheck_hash(h: Option<ThinPrint>, described: bool) -> String {
     match h {
         None => "-".to_string(),
-        Some(p) => format!("{}:{}", p.visible, p.hash),
+        Some(p) => format!(
+            "{}{}:{}",
+            if described {
+                RECHECK_PRINT_TAG
+            } else {
+                RECHECK_PRINT_TAG_UNDESCRIBED
+            },
+            p.visible,
+            p.hash
+        ),
     }
 }
+
+/// Marks a fingerprint taken the current way (`content_print`: the first
+/// `LLM_TEXT_CHARS` of the text). An untagged value was taken over the whole
+/// text and can never match a current one, so it reads as absent: a free
+/// re-baseline, rather than a paid "change" for every long site.
+const RECHECK_PRINT_TAG: &str = "p2:";
+/// The same, for a fingerprint the published description does not reflect.
+const RECHECK_PRINT_TAG_UNDESCRIBED: &str = "p2u:";
 
 /// Parse the hash column. Anything unrecognised reads as ABSENT — a corrupt
 /// value here only costs one extra reclassification on the next differing
 /// check, never a wrong decision, so failing open is the safe direction
 /// (mirrors `ThinStreak::decode`'s own reasoning).
-fn decode_recheck_hash(s: &str) -> Option<ThinPrint> {
-    if s == "-" {
-        return None;
-    }
+fn decode_recheck_hash(s: &str) -> Option<(ThinPrint, bool)> {
+    let (s, described) = match s.strip_prefix(RECHECK_PRINT_TAG) {
+        Some(rest) => (rest, true),
+        None => (s.strip_prefix(RECHECK_PRINT_TAG_UNDESCRIBED)?, false),
+    };
     let mut f = s.splitn(2, ':');
     let visible: usize = f.next()?.parse().ok()?;
     let hash: u64 = f.next()?.parse().ok()?;
-    Some(ThinPrint { visible, hash })
+    Some((ThinPrint { visible, hash }, described))
 }
 
 impl RecheckSchedule {
@@ -4756,12 +4752,18 @@ impl RecheckSchedule {
                 else {
                     continue;
                 };
+                let decoded = decode_recheck_hash(hash);
                 entries.insert(
                     subject.to_string(),
                     RecheckEntry {
-                        next_check_due,
+                        // A deadline written by the old exponential backoff
+                        // could be weeks out; never wait longer than the
+                        // current cadence from the last check.
+                        next_check_due: next_check_due
+                            .min(last_checked_at.saturating_add(RECHECK_INTERVAL_SECS)),
                         current_interval_secs,
-                        last_content_hash: decode_recheck_hash(hash),
+                        last_content_hash: decoded.map(|(p, _)| p),
+                        described: decoded.is_some_and(|(_, d)| d),
                         last_checked_at,
                         consecutive_unreachable,
                     },
@@ -4790,7 +4792,7 @@ impl RecheckSchedule {
                     "{subject}\t{}\t{}\t{}\t{}\t{}\n",
                     e.next_check_due,
                     e.current_interval_secs,
-                    encode_recheck_hash(e.last_content_hash),
+                    encode_recheck_hash(e.last_content_hash, e.described),
                     e.last_checked_at,
                     e.consecutive_unreachable
                 )
@@ -4823,21 +4825,21 @@ impl RecheckSchedule {
         }
     }
 
-    /// First sighting of a subject: seed it due at its tier's starting
-    /// interval from now, rather than immediately. It was just classified
-    /// fresh by the ordinary crawl (or freshly seen by this sweep for the
-    /// first time), so there is nothing new to learn by re-fetching it the
-    /// same day.
-    fn seed_if_new(&mut self, subject: &str, tier: RecheckTier, now: u64) {
+    /// First sighting of a subject: due at once, with no fingerprint. The
+    /// first check only records a baseline (see `run_recheck_pass`), so being
+    /// due immediately costs a render and no tokens, and it means a site's
+    /// changes are tracked from the next day on.
+    fn seed_if_new(&mut self, subject: &str, now: u64) {
         if self.entries.contains_key(subject) {
             return;
         }
         self.entries.insert(
             subject.to_string(),
             RecheckEntry {
-                next_check_due: now.saturating_add(tier.start_secs()),
-                current_interval_secs: tier.start_secs(),
+                next_check_due: now,
+                current_interval_secs: RECHECK_INTERVAL_SECS,
                 last_content_hash: None,
+                described: false,
                 last_checked_at: now,
                 consecutive_unreachable: 0,
             },
@@ -4851,38 +4853,67 @@ impl RecheckSchedule {
             .is_some_and(|e| now >= e.next_check_due)
     }
 
+    /// When `subject` falls due, for ordering a pass longest-waiting first.
+    fn due_at(&self, subject: &str) -> u64 {
+        self.entries.get(subject).map_or(0, |e| e.next_check_due)
+    }
+
     fn last_hash(&self, subject: &str) -> Option<ThinPrint> {
         self.entries.get(subject).and_then(|e| e.last_content_hash)
     }
 
-    /// Nothing changed: double the interval (capped at the tier's
-    /// population-derived ceiling), and clear the unreachable streak — a
-    /// SUCCESSFUL fetch that merely matched the prior fingerprint proves the
-    /// resource is reachable regardless of any earlier misses.
-    fn record_unchanged(&mut self, subject: &str, ceiling: u64, now: u64) {
+    /// A successful check: record `hash` as the content now published (it is
+    /// unchanged, a first baseline, or a change that was just acted on), make
+    /// the subject due again tomorrow, and clear the unreachable streak. A
+    /// SUCCESSFUL fetch proves the resource is reachable regardless of any
+    /// earlier misses.
+    fn record_checked(&mut self, subject: &str, hash: ThinPrint, now: u64) {
+        self.record(subject, hash, true, now);
+    }
+
+    /// A change consumed WITHOUT a correction landing: recorded so it is not
+    /// paid for again, but marked so the published description is not taken
+    /// to reflect it.
+    fn record_undescribed(&mut self, subject: &str, hash: ThinPrint, now: u64) {
+        self.record(subject, hash, false, now);
+    }
+
+    /// Whether the published description reflects the recorded fingerprint.
+    fn described(&self, subject: &str) -> bool {
+        self.entries.get(subject).is_some_and(|e| e.described)
+    }
+
+    fn record(&mut self, subject: &str, hash: ThinPrint, described: bool, now: u64) {
         if let Some(e) = self.entries.get_mut(subject) {
-            e.current_interval_secs = e.current_interval_secs.saturating_mul(2).min(ceiling);
-            e.next_check_due = now.saturating_add(e.current_interval_secs);
-            e.last_checked_at = now;
+            e.last_content_hash = Some(hash);
+            e.described = described;
             e.consecutive_unreachable = 0;
+            e.current_interval_secs = RECHECK_INTERVAL_SECS;
+            e.next_check_due = now.saturating_add(RECHECK_INTERVAL_SECS);
+            e.last_checked_at = now;
             self.dirty = true;
         }
     }
 
-    /// Content changed (or this is the first fingerprint ever recorded for the
-    /// subject): reset the interval to the tier's starting value. A page that
-    /// just changed is more likely to change again soon than one that has been
-    /// stable for weeks — the responsive half of the schedule, which must not
-    /// degrade regardless of index size; only the "keep re-confirming something
-    /// stable" half is allowed to lengthen.
-    fn record_changed(&mut self, subject: &str, tier: RecheckTier, hash: ThinPrint, now: u64) {
+    /// Due again tomorrow, touching nothing else: for an entry decided without
+    /// a fetch, or one whose unreachable stamp is on record.
+    fn reschedule(&mut self, subject: &str, now: u64) {
         if let Some(e) = self.entries.get_mut(subject) {
-            e.current_interval_secs = tier.start_secs();
-            e.next_check_due = now.saturating_add(tier.start_secs());
-            e.last_content_hash = Some(hash);
+            e.current_interval_secs = RECHECK_INTERVAL_SECS;
+            e.next_check_due = now.saturating_add(RECHECK_INTERVAL_SECS);
             e.last_checked_at = now;
-            e.consecutive_unreachable = 0;
             self.dirty = true;
+        }
+    }
+
+    /// The site answered: whatever became of its content, it is not gone, so
+    /// any run of misses is broken.
+    fn answered(&mut self, subject: &str) {
+        if let Some(e) = self.entries.get_mut(subject) {
+            if e.consecutive_unreachable != 0 {
+                e.consecutive_unreachable = 0;
+                self.dirty = true;
+            }
         }
     }
 
@@ -4899,26 +4930,149 @@ impl RecheckSchedule {
     }
 }
 
-/// One pass of the self-scaling re-verification sweep. See the module doc
-/// above this section, and `--recheck`.
+/// Why a fetch says nothing about whether the site changed, if it does not.
+/// Its text differs from a real render of the same unchanged site, so comparing
+/// it would spend tokens describing the wrong page and could publish that
+/// description. The subject records nothing and is tried again next pass.
+///
+/// - Not rendered: the renderer failed (or none is configured) and the static
+///   fallback answered, which is the app shell, not the site.
+/// - Truncated: the walk stopped early, so the text is a prefix of the site.
+///   Stricter than `fetch_site`, which accepts a walk that stopped before its
+///   first step: that is the entry page alone, a fine thing to describe but a
+///   different text from yesterday's full walk.
+fn fetch_inconclusive(page: &Page) -> Option<&'static str> {
+    if page.truncated {
+        Some("walk cut short")
+    } else if !page.rendered {
+        Some("not rendered")
+    } else {
+        None
+    }
+}
+
+/// A `fetch_site` refusal that means "the site was not seen", not "the site is
+/// gone": the app answered with its not-loaded placeholder, or the walk was cut
+/// short. Neither may count as a change, nor as a strike toward `unreachable`.
+fn refusal_inconclusive(e: &anyhow::Error) -> Option<&'static str> {
+    e.chain().find_map(|c| {
+        if c.downcast_ref::<PlaceholderPage>().is_some() {
+            Some("app served its not-loaded placeholder")
+        } else if c.downcast_ref::<TruncatedWalk>().is_some() {
+            Some("walk cut short")
+        } else {
+            None
+        }
+    })
+}
+
+/// The fingerprint the sweep compares: of the text the model would be given,
+/// which `describe_llm` cuts to `LLM_TEXT_CHARS`. A change past that point
+/// (a feed's older items, a footer counter) cannot change the description, so
+/// it must not buy one.
+fn content_print(body: &str) -> ThinPrint {
+    let seen: String = body.chars().take(LLM_TEXT_CHARS).collect();
+    let visible = seen.trim().chars().count();
+    ThinPrint::of(&seen, visible)
+}
+
+/// What a fresh fingerprint means against the one recorded last time.
+#[derive(Debug, PartialEq, Eq)]
+enum ContentVerdict {
+    /// Nothing recorded yet: record this one, and call no model.
+    Baseline,
+    Unchanged,
+    /// A render too thin to describe that does not exactly match the recorded
+    /// fingerprint (or there is none). So `Changed` is always describable. Far more often a render that caught the page
+    /// before its content arrived than a site that emptied itself, and
+    /// recording it would make the next good render a paid "change". Record
+    /// nothing.
+    ThinRender,
+    /// The only verdict that may spend tokens.
+    Changed,
+}
+
+/// A thin render with no fingerprint is not a baseline either, so a site that is
+/// always thin is never compared; it shows only as an inconclusive count (#97).
+///
+/// A first sighting is a baseline, not a change. There is nothing to compare
+/// against, so the description published when the site was indexed is taken as
+/// current. Treating it as a change would re-describe the whole index the day
+/// the sweep is first enabled, every site again whenever the schedule file is
+/// lost, and every new entry the day after it was described.
+fn content_verdict(prev: Option<ThinPrint>, fresh: ThinPrint) -> ContentVerdict {
+    match prev {
+        Some(p) if p == fresh => ContentVerdict::Unchanged,
+        _ if fresh.visible < MIN_DESCRIBABLE_CHARS => ContentVerdict::ThinRender,
+        None => ContentVerdict::Baseline,
+        Some(_) => ContentVerdict::Changed,
+    }
+}
+
+/// The recheckable entries this pass checks, longest-waiting first, at most
+/// `max`; and how many were due in all. Ordering by subject id instead would
+/// hand the same first `max` subjects every pass once the index outgrew the
+/// cap, and the rest would never be checked.
+fn select_due<'a>(
+    live: &'a [LiveEntry],
+    schedule: &RecheckSchedule,
+    now: u64,
+    max: usize,
+) -> (Vec<&'a LiveEntry>, usize) {
+    let mut due: Vec<&LiveEntry> = live
+        .iter()
+        .filter(|e| e.recheckable() && schedule.is_due(&e.subject_id, now))
+        .collect();
+    due.sort_by(|a, b| {
+        (schedule.due_at(&a.subject_id), &a.subject_id)
+            .cmp(&(schedule.due_at(&b.subject_id), &b.subject_id))
+    });
+    let total = due.len();
+    due.truncate(max);
+    (due, total)
+}
+
+/// Whether this pass's failures look like OUR outage (the node, gateway or
+/// renderer down) rather than sites going away one by one: more than half of
+/// the fetches that got an answer either way failed. Stamping `unreachable`
+/// then would mint a signed version for most of the index, and as many again to
+/// restore them when the outage ends.
+fn looks_like_outage(failed: usize, attempted: usize) -> bool {
+    attempted >= 4 && failed * 2 > attempted
+}
+
+/// What one outage takes down together: every site of one app (its container
+/// can be down while the rest of the network is fine), or the plain contract
+/// sites. Judged per group as well as overall, because one app's outage is a
+/// minority of the index and would pass the overall check.
+fn outage_group(locator: &str) -> &str {
+    locator
+        .strip_prefix("app:")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("freenet")
+}
+
+/// One pass of the daily re-verification sweep. See the section comment above
+/// and `--recheck`.
 ///
 /// Enumerates the LIVE index via `atlasctl show --json` (never a second fetch
 /// mechanism — that one already exists and produces exactly what is needed),
-/// walks whatever the local schedule says is due (bounded by
-/// `--recheck-max`), and for each: re-fetches through the SAME
-/// `get_page_enumerating` path
-/// new locators use, fingerprints the content exactly as `ThinPrint`/
-/// `normalise_text`/`fnv1a64` already do for thin-content retirement, and acts
-/// on what it finds — see the outcome branches inline below for the specific
-/// rule each one follows.
+/// walks the recheckable entries the local schedule says are due (longest
+/// waiting first, bounded by `--recheck-max`), and for each: re-fetches through
+/// the SAME `get_page_enumerating` path new locators use, fingerprints the
+/// content exactly as `ThinPrint`/`normalise_text`/`fnv1a64` already do for
+/// thin-content retirement, and acts on what it finds — see the outcome
+/// branches inline below for the specific rule each one follows.
 ///
-/// Routes every reclassification through the SAME `Budget` the ordinary crawl
-/// uses via `try_take`/`settle`, so `--monthly-max` bounds this pass too. The
-/// population-derived ceilings keep the RENDER count small (tens, not
-/// hundreds, a day) but every render whose content changed is a real, billed
-/// OpenAI call, up to a full reservation, and nothing
-/// about "renders are cheap" makes that call free. `--recheck-max` remains a
-/// separate safety valve on top, not a substitute for the money cap.
+/// Tokens are spent ONLY when a fingerprint differs from one already recorded.
+/// A first sighting records a baseline and stops; a fetch that could not see
+/// the real site (the renderer failed and the static fallback answered, or an
+/// app walk was cut short) is inconclusive and records nothing, because its
+/// text differs from a real render of the same unchanged site. A changed page
+/// is re-described through the SAME `Budget` the ordinary crawl uses via
+/// `try_take`/`settle`, so `--monthly-max` bounds this pass too.
+/// `--recheck-max` remains a separate safety valve on top, not a substitute for
+/// the money cap.
 fn run_recheck_pass(
     cli: &Cli,
     recheck_state_path: &Path,
@@ -4928,23 +5082,16 @@ fn run_recheck_pass(
     now: u64,
 ) -> Result<()> {
     let live = fetch_live_index(cli)?;
-    let live_ids: HashSet<String> = live.iter().map(|e| e.subject_id.clone()).collect();
+    let live_ids: HashSet<String> = live
+        .iter()
+        .filter(|e| e.recheckable())
+        .map(|e| e.subject_id.clone())
+        .collect();
 
     let mut schedule = RecheckSchedule::load(recheck_state_path);
     schedule.prune_to(&live_ids);
-
-    // Tiers and population counts come from the SAME snapshot.
-    let mut standard_pop = 0usize;
-    let mut highdrift_pop = 0usize;
-    let mut tier_of: HashMap<String, RecheckTier> = HashMap::new();
-    for e in &live {
-        let tier = RecheckTier::of(&e.locator);
-        match tier {
-            RecheckTier::Standard => standard_pop += 1,
-            RecheckTier::HighDrift => highdrift_pop += 1,
-        }
-        tier_of.insert(e.subject_id.clone(), tier);
-        schedule.seed_if_new(&e.subject_id, tier, now);
+    for id in &live_ids {
+        schedule.seed_if_new(id, now);
     }
 
     let key = std::env::var("OPENAI_API_KEY")
@@ -4964,29 +5111,50 @@ fn run_recheck_pass(
     let client = http_client()?;
     let gw = gateway_http_base(&cli.node);
     let registry = AppRegistryView::load(cli);
+    let mut baselines = AppBaselines::default();
     let mut decisions = DecisionLog::open(decisions_path);
 
-    let mut due: Vec<&LiveEntry> = live
-        .iter()
-        .filter(|e| schedule.is_due(&e.subject_id, now))
-        .collect();
-    due.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-    due.truncate(cli.recheck_max);
+    let (due, total_due) = select_due(&live, &schedule, now, cli.recheck_max);
+    if total_due > due.len() {
+        eprintln!(
+            "warn: recheck: {total_due} sites are due but --recheck-max is {}; the \
+             rest wait for a later pass, so not every site is checked daily. Raise \
+             --recheck-max.",
+            cli.recheck_max
+        );
+    }
 
     let mut checked = 0usize;
+    let mut baselined = 0usize;
     let mut unchanged = 0usize;
     let mut corrected = 0usize;
     let mut flagged = 0usize;
+    let mut inconclusive = 0usize;
     let mut unreachable_marked = 0usize;
+    let mut restored = 0usize;
     let mut skipped_no_key = 0usize;
     let mut skipped_no_budget = 0usize;
+    // Set by the first transient model failure: the rest of the pass leaves its
+    // changes pending rather than calling (and reserving budget for) a model
+    // that is not answering.
+    let mut llm_unavailable = false;
+    // `LlmFailure::Unsure` failures, decided after the loop, and how many came
+    // in a row (two with no success between stop the model for the pass).
+    let mut unsure: Vec<(&LiveEntry, ThinPrint, String)> = Vec::new();
+    let mut unsure_streak = 0usize;
+    let mut model_answered = false;
+    // Misses become strikes (and stamps) after the loop, once the pass can tell
+    // an outage of its own from sites that are really gone. See
+    // `looks_like_outage`.
+    let mut failures: Vec<&LiveEntry> = Vec::new();
+    // Per outage group: (failed, attempted).
+    let mut groups: HashMap<&str, (usize, usize)> = HashMap::new();
 
     for e in due {
-        let tier = tier_of[&e.subject_id];
-        let ceiling = tier.ceiling_secs(match tier {
-            RecheckTier::Standard => standard_pop,
-            RecheckTier::HighDrift => highdrift_pop,
-        });
+        // Persist what the previous subject settled before starting a render
+        // that may hang or be killed: a correction already published and
+        // forgotten would read as a change, and be paid for, all over again.
+        schedule.save();
         // An entry published as anything but general is decided by its own live
         // flags, before any fetch, budget or model call: it is flagged for
         // `--not-general-tombstone` and never re-published as general.
@@ -5002,170 +5170,378 @@ fn run_recheck_pass(
                      landing and adult-sections flags, not the model) — flagging",
                     e.subject_id
                 );
-                schedule.record_unchanged(&e.subject_id, ceiling, now);
                 flagged += 1;
             }
+            schedule.reschedule(&e.subject_id, now);
             continue;
         }
-        let app = registry.app_of(&e.locator);
-        let enumerate = app
-            .as_ref()
-            .map(|(_, resource)| (resource.as_str(), cli.app_max_pages));
-        match get_page_enumerating(cli, &client, &gw, &e.locator, &registry, enumerate) {
+        // An app the registry does not know (or a registry that failed to load)
+        // says nothing about the site; it must not become a strike.
+        if e.locator.starts_with("app:") && registry.app_of(&e.locator).is_none() {
+            eprintln!(
+                "  recheck: {} inconclusive (its app is not in the registry) — nothing \
+                 recorded",
+                e.subject_id
+            );
+            schedule.reschedule(&e.subject_id, now);
+            inconclusive += 1;
+            continue;
+        }
+        // `fetch_site`, the indexer's own path: it refuses an app's not-loaded
+        // placeholder and drops walk pages that serve ANOTHER site's content.
+        // Without those screens a short Delta site's fingerprint, and any
+        // description bought on it, would include its neighbours' text.
+        let page = match fetch_site(cli, &client, &gw, &e.locator, &registry, &mut baselines) {
+            Ok(page) => page,
             Err(err) => {
-                eprintln!("  recheck: {} unreachable ({err:#})", e.subject_id);
-                checked += 1;
-                if schedule.record_unreachable(&e.subject_id, now)
-                    && recheck_update(cli, &e.subject_id, e.version, "unreachable", None).is_ok()
-                {
-                    unreachable_marked += 1;
-                    // Back off like an unchanged result once the stamp is
-                    // actually on record: a confirmed-dead resource must not be
-                    // re-hammered daily forever. If the stamp FAILED to
-                    // publish, the schedule is left untouched on purpose — the
-                    // strike count `record_unreachable` already bumped stands,
-                    // so the next pass either hits the threshold again
-                    // immediately (retrying the stamp) or the resource comes
-                    // back and the streak clears normally. Backing off here on
-                    // a failed publish would assert "confirmed dead" for a
-                    // status nobody ever recorded.
-                    schedule.record_unchanged(&e.subject_id, ceiling, now);
+                if let Some(why) = refusal_inconclusive(&err) {
+                    eprintln!(
+                        "  recheck: {} inconclusive ({why}) — nothing recorded",
+                        e.subject_id
+                    );
+                    inconclusive += 1;
+                } else {
+                    eprintln!("  recheck: {} unreachable ({err:#})", e.subject_id);
+                    // Not a strike yet: whether this miss is the site's or an
+                    // outage of ours is only known once the pass is over.
+                    failures.push(e);
+                    let g = groups.entry(outage_group(&e.locator)).or_default();
+                    g.0 += 1;
+                    g.1 += 1;
                 }
+                schedule.reschedule(&e.subject_id, now);
+                continue;
             }
-            Ok(page) => {
-                checked += 1;
-                // Same widened view `index_page` classifies from, so a
-                // re-checked resource is judged by the identical rule a
-                // freshly-discovered one is — otherwise a page whose head
-                // carries a description would pass on first discovery and then
-                // fail this same floor on its very next re-check.
-                let body = page.text_for_classification();
-                let visible = body.trim().chars().count();
-                let print = ThinPrint::of(&body, visible);
-                if schedule.last_hash(&e.subject_id) == Some(print) {
-                    schedule.record_unchanged(&e.subject_id, ceiling, now);
-                    unchanged += 1;
-                    continue;
+        };
+        if let Some(why) = fetch_inconclusive(&page) {
+            eprintln!(
+                "  recheck: {} inconclusive ({why}) — nothing recorded",
+                e.subject_id
+            );
+            schedule.reschedule(&e.subject_id, now);
+            inconclusive += 1;
+            continue;
+        }
+        // The probe that arms `fetch_site`'s placeholder screen runs on the
+        // app's first site of the pass. If it failed, nothing was screened:
+        // a placeholder or a neighbour's page would read as this site.
+        if let Some((slug, _)) = registry.app_of(&e.locator) {
+            if !baselines.screened(&slug) {
+                eprintln!(
+                    "  recheck: {} inconclusive (app `{slug}` placeholder screen \
+                     unavailable this pass) — nothing recorded",
+                    e.subject_id
+                );
+                schedule.reschedule(&e.subject_id, now);
+                inconclusive += 1;
+                continue;
+            }
+        }
+        // It answered: a success for the outage gate, whatever the content, and
+        // the end of any run of misses.
+        groups.entry(outage_group(&e.locator)).or_default().1 += 1;
+        schedule.answered(&e.subject_id);
+        checked += 1;
+        // `live` means "fetched, and still describable as listed", not merely
+        // reachable. So an "unreachable" stamp is lifted only where that is
+        // true: unchanged content the published description reflects, or a
+        // correction (which writes `live` itself). A site that came back
+        // changed, or whose change could not be described, keeps its stamp.
+        let stamped = e.verified_status.as_deref() == Some(UNREACHABLE_STATUS);
+        // Same widened view `index_page` classifies from, so a re-checked
+        // resource is judged by the identical rule a freshly-discovered one is.
+        let body = page.text_for_classification();
+        let print = content_print(&body);
+        let visible = print.visible;
+        match content_verdict(schedule.last_hash(&e.subject_id), print) {
+            // A first sighting is taken as described: the published text is all
+            // there is to go on. Not so for a site stamped unreachable, which may
+            // have changed while it was down (or the schedule was lost while it
+            // was): that one is described afresh below, once, and the
+            // correction is what lifts its stamp.
+            ContentVerdict::Baseline if !stamped => {
+                baselined += 1;
+                schedule.record_checked(&e.subject_id, print, now);
+                continue;
+            }
+            ContentVerdict::Unchanged => {
+                unchanged += 1;
+                let described = schedule.described(&e.subject_id);
+                schedule.record(&e.subject_id, print, described, now);
+                if stamped && described {
+                    match recheck_update(cli, &e.subject_id, e.version, "live", None) {
+                        Ok(()) => restored += 1,
+                        Err(err) => eprintln!(
+                            "  recheck: {} answered unchanged but could not be restored \
+                             to live ({err:#})",
+                            e.subject_id
+                        ),
+                    }
                 }
-                // Content differs from the last check (or there is no prior
-                // fingerprint at all). Too thin to safely classify at all —
-                // same floor a new locator is judged on — is itself worth a
-                // curator's look rather than a silent LLM guess on ~nothing.
-                if visible < MIN_DESCRIBABLE_CHARS {
-                    // Gated on the log write succeeding, matching `index_page`'s
-                    // established discipline elsewhere in this file: advancing
-                    // the schedule here means "this has been recorded", and if
-                    // the record failed that would be false. On failure the
-                    // entry simply stays due and is retried next pass.
+                continue;
+            }
+            ContentVerdict::ThinRender => {
+                eprintln!(
+                    "  recheck: {} rendered thin ({visible} chars) with no thin \
+                     fingerprint to match — treating as a bad render, nothing recorded",
+                    e.subject_id
+                );
+                schedule.reschedule(&e.subject_id, now);
+                inconclusive += 1;
+                continue;
+            }
+            ContentVerdict::Baseline | ContentVerdict::Changed => {}
+        }
+        // No key, or no budget: the fingerprint is NOT recorded, so the change
+        // is still pending and the next pass sees it again. Rescheduled all the
+        // same, so a backlog of changes waiting for headroom cannot hold the
+        // oldest-due slots against sites that have not been checked at all.
+        let Some(k) = key.as_deref().filter(|_| !llm_unavailable) else {
+            schedule.reschedule(&e.subject_id, now);
+            skipped_no_key += 1;
+            continue;
+        };
+        // No headroom: skip before the confirming render, so a refused
+        // reservation does not also cost that render.
+        if !budget.would_take(&e.locator) {
+            schedule.reschedule(&e.subject_id, now);
+            skipped_no_budget += 1;
+            continue;
+        }
+        // Confirm before paying: render again and require the same fingerprint.
+        // A page that flaps between two texts (a loading shell on one render,
+        // the content on the next) would otherwise buy a description, and a
+        // signed version, on every flip. This costs one render, and only for a
+        // site that already looks changed.
+        let confirmed = fetch_site(cli, &client, &gw, &e.locator, &registry, &mut baselines)
+            .ok()
+            .filter(|p| fetch_inconclusive(p).is_none())
+            .map(|p| content_print(&p.text_for_classification()));
+        if confirmed != Some(print) {
+            eprintln!(
+                "  recheck: {} inconclusive (changed, but a second render did not \
+                 match) — nothing recorded",
+                e.subject_id
+            );
+            schedule.reschedule(&e.subject_id, now);
+            inconclusive += 1;
+            continue;
+        }
+        // Same budget the ordinary crawl uses, taken only for a confirmed
+        // change: a reservation counts against the daily call cap even when
+        // refunded, so one taken for a flapping page would cost every day.
+        if budget.try_take(&e.locator).is_err() {
+            schedule.reschedule(&e.subject_id, now);
+            skipped_no_budget += 1;
+            continue;
+        }
+        let mut usage: Option<Usage> = None;
+        let desc_result = describe_llm(&client, k, &model, &e.locator, &body, &mut usage);
+        budget.settle(usage.map(|u| prices.cost(&u)));
+        // From here on, an outcome that would repeat on the same text records
+        // the fingerprint: a refused request, unparseable output, a rejected
+        // update. Leaving the subject "changed" would buy it again every day;
+        // what was lost goes to the decision log for a curator instead. Any
+        // other failure leaves the change pending (see
+        // `llm_failure_is_about_the_text`), so a rename seen on a bad day, or
+        // while the key is broken, is not lost.
+        let desc = match desc_result {
+            Ok(d) => {
+                model_answered = true;
+                unsure_streak = 0;
+                d
+            }
+            Err(err) => {
+                eprintln!(
+                    "  recheck: {} reclassification failed ({err:#})",
+                    e.subject_id
+                );
+                let class = classify_llm_failure(&err);
+                if class == LlmFailure::Ours {
+                    llm_unavailable = true;
+                    schedule.reschedule(&e.subject_id, now);
+                } else if class == LlmFailure::Unsure {
+                    // Due a second after the rest of today's batch, so
+                    // tomorrow the others are described first and can show
+                    // whether the setup works, rather than this page failing
+                    // first, every day, ahead of them.
+                    schedule.reschedule(&e.subject_id, now.saturating_add(1));
+                    unsure.push((e, print, format!("{err:#}")));
+                    unsure_streak += 1;
+                    if unsure_streak >= 2 {
+                        llm_unavailable = true;
+                    }
+                } else {
+                    schedule.record_undescribed(&e.subject_id, print, now);
+                    schedule.save();
                     if decisions.record(
                         &e.locator,
                         Outcome::FlaggedOnRecheck,
-                        &format!(
-                            "content changed and is now too thin to classify ({visible} chars)"
-                        ),
+                        &format!("content changed but re-description failed: {err:#}"),
                         now,
                     ) {
+                        flagged += 1;
+                    }
+                }
+                continue;
+            }
+        };
+        let admission = desc.assessment.as_ref().map(Assessment::admit);
+        match admission {
+            Some(Admission::Admit) | None => {
+                // Persisted BEFORE the publish: a pass killed after the write
+                // would otherwise see the old fingerprint next time, and pay and
+                // publish the same change again. Undescribed until the publish
+                // lands, so a kill in between cannot later lift a stamp.
+                schedule.record_undescribed(&e.subject_id, print, now);
+                schedule.save();
+                // Known window: killed between this save and the publish, the
+                // change is consumed unpublished. Publishing first instead
+                // would pay for it twice; this order never does.
+                match recheck_update(cli, &e.subject_id, e.version, "live", Some(&desc)) {
+                    Ok(()) => {
+                        schedule.record_checked(&e.subject_id, print, now);
+                        schedule.save();
+                        corrected += 1;
+                        if stamped {
+                            restored += 1;
+                        }
+                    }
+                    Err(err) => {
                         eprintln!(
-                            "  recheck: {} now too thin to classify ({visible} chars) — \
+                            "  recheck: {} correction did not publish ({err:#}) — \
                              flagging for review",
                             e.subject_id
                         );
-                        schedule.record_changed(&e.subject_id, tier, print, now);
-                        flagged += 1;
-                    }
-                    continue;
-                }
-                let Some(k) = key.as_deref() else {
-                    skipped_no_key += 1;
-                    continue;
-                };
-                // Same budget the ordinary crawl uses. A denial here behaves
-                // exactly like a denial there: the entry is left alone (NOT
-                // marked seen, NOT advanced) so it is simply retried on a later
-                // pass once headroom returns, rather than silently reclassified
-                // for free.
-                if budget.try_take(&e.locator).is_err() {
-                    skipped_no_budget += 1;
-                    continue;
-                }
-                let mut usage: Option<Usage> = None;
-                let desc_result = describe_llm(&client, k, &model, &e.locator, &body, &mut usage);
-                budget.settle(usage.map(|u| prices.cost(&u)));
-                let desc = match desc_result {
-                    Ok(d) => d,
-                    Err(err) => {
-                        eprintln!(
-                            "  recheck: {} reclassification failed ({err:#})",
-                            e.subject_id
-                        );
-                        continue;
-                    }
-                };
-                let admission = desc.assessment.as_ref().map(Assessment::admit);
-                match admission {
-                    Some(Admission::Admit) | None => {
-                        // Only advance the schedule when the correction
-                        // actually PUBLISHED. On failure (a version race
-                        // against a concurrent editor, a network error), the
-                        // entry must stay exactly as due as it was — recording
-                        // success here would make a correction that never
-                        // landed indistinguishable, on the next pass, from one
-                        // that did, and it would never be retried.
-                        if recheck_update(cli, &e.subject_id, e.version, "live", Some(&desc))
-                            .is_ok()
-                        {
-                            corrected += 1;
-                            schedule.record_changed(&e.subject_id, tier, print, now);
-                        }
-                    }
-                    Some(Admission::Refuse(outcome)) => {
-                        // Leave the published entry untouched: this is a
-                        // bigger, more consequential decision than correcting
-                        // a description, and this crawler's whole design is
-                        // about not making irreversible calls on ambiguous
-                        // evidence. A curator reviews and removes it via
-                        // `atlasctl remove` if warranted.
-                        let evidence = desc
-                            .assessment
-                            .as_ref()
-                            .map(|a| a.evidence_for(outcome))
-                            .unwrap_or_default();
-                        // Same gate as the too-thin arm above: only advance once
-                        // the flag is actually on record.
                         if decisions.record(
                             &e.locator,
                             Outcome::FlaggedOnRecheck,
                             &format!(
-                                "would now be refused on recheck: {}{}{evidence}",
-                                outcome.token(),
-                                if evidence.is_empty() { "" } else { " — " }
+                                "content changed but the correction did not publish \
+                                 (title would be {:?}): {err:#}",
+                                desc.title
                             ),
                             now,
                         ) {
-                            eprintln!(
-                                "  recheck: {} would now be refused ({}) — leaving \
-                                 published, flagging for review",
-                                e.subject_id,
-                                outcome.token()
-                            );
-                            schedule.record_changed(&e.subject_id, tier, print, now);
                             flagged += 1;
                         }
                     }
                 }
             }
+            Some(Admission::Refuse(outcome)) => {
+                // Leave the published entry untouched: this is a
+                // bigger, more consequential decision than correcting
+                // a description, and this crawler's whole design is
+                // about not making irreversible calls on ambiguous
+                // evidence. A curator reviews and removes it via
+                // `atlasctl remove` if warranted.
+                let evidence = desc
+                    .assessment
+                    .as_ref()
+                    .map(|a| a.evidence_for(outcome))
+                    .unwrap_or_default();
+                // The model call is paid for, so the fingerprint is
+                // recorded even if the flag could not be: otherwise the
+                // same text is bought again tomorrow.
+                schedule.record_undescribed(&e.subject_id, print, now);
+                schedule.save();
+                if decisions.record(
+                    &e.locator,
+                    Outcome::FlaggedOnRecheck,
+                    &format!(
+                        "would now be refused on recheck: {}{}{evidence}",
+                        outcome.token(),
+                        if evidence.is_empty() { "" } else { " — " }
+                    ),
+                    now,
+                ) {
+                    eprintln!(
+                        "  recheck: {} would now be refused ({}) — leaving \
+                         published, flagging for review",
+                        e.subject_id,
+                        outcome.token()
+                    );
+                    flagged += 1;
+                } else {
+                    eprintln!(
+                        "  recheck: {} would now be refused ({}), but the flag could \
+                         not be recorded",
+                        e.subject_id,
+                        outcome.token()
+                    );
+                }
+            }
         }
+    }
+
+    // Misses, now that the pass is over: an outage of our own (across the
+    // whole pass, or within one app's group while the rest of the network
+    // answers) is no evidence about any one site, so its misses are not
+    // strikes. Otherwise each miss is a strike, and the third in a row stamps
+    // the entry, unless it is already on record (stamping again would mint a
+    // signed version every day the site stays down).
+    let (failed, attempted) = groups
+        .values()
+        .fold((0, 0), |(f, a), &(gf, ga)| (f + gf, a + ga));
+    let pass_outage = looks_like_outage(failed, attempted);
+    let in_outage = |e: &LiveEntry| {
+        pass_outage
+            || groups
+                .get(outage_group(&e.locator))
+                .is_some_and(|&(f, a)| looks_like_outage(f, a))
+    };
+    // An unsure failure was about its page if the model described anything
+    // else this pass: the setup works. Consume it then, like any failure about
+    // the text; otherwise it stays pending for a day the model answers.
+    if model_answered {
+        for (e, print, err) in unsure {
+            schedule.record_undescribed(&e.subject_id, print, now);
+            if decisions.record(
+                &e.locator,
+                Outcome::FlaggedOnRecheck,
+                &format!("content changed but re-description failed: {err}"),
+                now,
+            ) {
+                flagged += 1;
+            }
+        }
+        schedule.save();
+    }
+    let mut withheld = 0usize;
+    for e in failures {
+        if in_outage(e) {
+            withheld += 1;
+            continue;
+        }
+        if schedule.record_unreachable(&e.subject_id, now)
+            && e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)
+            && recheck_update(cli, &e.subject_id, e.version, UNREACHABLE_STATUS, None).is_ok()
+        {
+            unreachable_marked += 1;
+        }
+    }
+    if withheld > 0 {
+        eprintln!(
+            "warn: recheck: {withheld} failures look like an outage here (or of their \
+             app), not sites going away — not counted as strikes"
+        );
     }
 
     if !schedule.save() {
         eprintln!("warn: recheck schedule could not be fully persisted this pass");
     }
     eprintln!(
-        "recheck complete: {checked} checked / {unchanged} unchanged / {corrected} corrected \
-         / {flagged} flagged / {unreachable_marked} marked unreachable / {skipped_no_key} \
-         skipped (no key) / {skipped_no_budget} skipped (budget) — {} standard, {} \
-         high-drift entries tracked",
-        standard_pop, highdrift_pop
+        "recheck complete: {checked} checked / {baselined} baselined / {unchanged} \
+         unchanged / {corrected} corrected / {flagged} flagged / {inconclusive} \
+         inconclusive / {failed} failed / {unreachable_marked} marked unreachable / \
+         {restored} restored to live / {skipped_no_key} skipped (no key or model \
+         unavailable) / {skipped_no_budget} skipped (budget) — {} sites tracked{}",
+        live_ids.len(),
+        if llm_unavailable {
+            " — the model stopped answering this pass; its changes are pending"
+        } else {
+            ""
+        }
     );
     Ok(())
 }
@@ -5964,6 +6340,81 @@ impl std::fmt::Display for UnresolvableApp {
 
 impl std::error::Error for UnresolvableApp {}
 
+/// OpenAI answered with a non-success status. Typed so the recheck sweep can
+/// tell a refusal that would repeat on the same text from one that will not.
+#[derive(Debug)]
+struct OpenAiStatus {
+    status: reqwest::StatusCode,
+    body: String,
+}
+
+impl std::fmt::Display for OpenAiStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "openai http {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for OpenAiStatus {}
+
+/// What a failed description says about whether the change may be consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LlmFailure {
+    /// About the page TEXT, so the same text would fail the same way: OpenAI
+    /// refused the input itself (400/422 with a code in `TEXT_ERROR_CODES`), or
+    /// answered and its output did not parse. The change is consumed.
+    AboutText,
+    /// A 400/422 with a code that does not say. It may be the page, or our own
+    /// setup (a parameter the configured model does not take, a billing
+    /// limit). Kept pending, and decided at the end of the pass: if another
+    /// description succeeded, the setup works and it was the page.
+    Unsure,
+    /// Anything else: no answer, a rate limit or quota, a server error, a
+    /// revoked key (401/403), a mistyped model (404), a body we could not read.
+    /// Kept pending, and the pass stops calling the model. Consuming a change
+    /// on one of those loses it for good, which is how a rename goes missing.
+    Ours,
+}
+
+/// Classify a failed `describe_llm`.
+///
+/// Not "was it billed": `describe_llm` records an estimated usage before it
+/// sends, so a request that never left the machine still looks billed.
+fn classify_llm_failure(e: &anyhow::Error) -> LlmFailure {
+    if let Some(s) = e.chain().find_map(|c| c.downcast_ref::<OpenAiStatus>()) {
+        if !matches!(
+            s.status,
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            return LlmFailure::Ours;
+        }
+        let code = serde_json::from_str::<serde_json::Value>(&s.body)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
+        return if code.is_some_and(|c| TEXT_ERROR_CODES.contains(&c.as_str())) {
+            LlmFailure::AboutText
+        } else {
+            LlmFailure::Unsure
+        };
+    }
+    if e.chain()
+        .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
+    {
+        LlmFailure::Ours
+    } else {
+        LlmFailure::AboutText
+    }
+}
+
+/// OpenAI error codes that are about the request's TEXT, so the same page would
+/// be refused the same way tomorrow. Any other code, or none, is
+/// `LlmFailure::Unsure`.
+const TEXT_ERROR_CODES: &[&str] = &[
+    "content_policy_violation",
+    "context_length_exceeded",
+    "string_above_max_length",
+    "invalid_prompt",
+];
+
 /// True if this error is a DETERMINISTIC refusal, so retrying it cannot help and
 /// charging it an attempt would eventually blacklist a page for good.
 fn is_deterministic_refusal(e: &anyhow::Error) -> bool {
@@ -6172,6 +6623,13 @@ impl AppBaselines {
             Some(Some(baseline)) => normalise_text(text) == *baseline,
             _ => false,
         }
+    }
+
+    /// Whether `is_placeholder` could actually screen pages of `slug` this run.
+    /// False before the first probe and after a failed one: then a placeholder
+    /// and another site's content both pass as the site's own.
+    fn screened(&self, slug: &str) -> bool {
+        matches!(self.by_slug.get(slug), Some(Some(_)))
     }
 }
 
@@ -7682,7 +8140,11 @@ fn describe_llm(
         *usage = Some(measured);
     }
     if !status.is_success() {
-        bail!("openai http {status}: {}", json);
+        return Err(OpenAiStatus {
+            status,
+            body: json.to_string(),
+        }
+        .into());
     }
     let content = json["choices"][0]["message"]["content"]
         .as_str()
@@ -11171,6 +11633,8 @@ mod tests {
             subject_id: format!("s-{landing}-{adult_sections}"),
             version: 3,
             locator: format!("freenet:{RIVER}/{landing}-{adult_sections}"),
+            kind: Some("Site".into()),
+            verified_status: None,
             added_at: None,
             landing_not_general: landing != "general",
             has_adult_sections: adult_sections,
@@ -11315,7 +11779,7 @@ mod tests {
         let at = production.find("fn run_recheck_pass(").unwrap();
         let body = &production[at..];
         let flags = body.find("if live_entry_not_general(e) {").unwrap();
-        for later in ["get_page_enumerating(", "budget.try_take(", "describe_llm("] {
+        for later in ["fetch_site(", "budget.try_take(", "describe_llm("] {
             assert!(
                 flags < body.find(later).unwrap(),
                 "{later} precedes the live-flag check"
@@ -11668,172 +12132,450 @@ mod tests {
         }
     }
 
-    // --- self-scaling re-verification ---
+    // --- daily re-verification ---
 
+    fn print(hash: u64) -> ThinPrint {
+        ThinPrint { visible: 300, hash }
+    }
+
+    /// The token rule the sweep exists to keep: only a fingerprint that differs
+    /// from a RECORDED one may reach the model. A first sighting is a baseline.
     #[test]
-    fn recheck_tier_is_high_drift_for_app_entries() {
+    fn only_a_change_against_a_recorded_fingerprint_is_a_change() {
+        assert_eq!(content_verdict(None, print(1)), ContentVerdict::Baseline);
         assert_eq!(
-            RecheckTier::of("app:delta/AWPjDQdKey"),
-            RecheckTier::HighDrift,
-            "an app-hosted locator can republish anything behind the same handle"
+            content_verdict(Some(print(1)), print(1)),
+            ContentVerdict::Unchanged
         );
         assert_eq!(
-            RecheckTier::of(&format!("freenet:{RIVER}/")),
-            RecheckTier::Standard
+            content_verdict(Some(print(1)), print(2)),
+            ContentVerdict::Changed
+        );
+        // The visible count is part of the fingerprint too.
+        assert_eq!(
+            content_verdict(
+                Some(ThinPrint {
+                    visible: 300,
+                    hash: 1
+                }),
+                ThinPrint {
+                    visible: 301,
+                    hash: 1
+                }
+            ),
+            ContentVerdict::Changed
         );
     }
 
-    /// At or below `floor_days * target_daily` entries the ceiling stays at the
-    /// fixed floor; beyond that it stretches so aggregate daily volume stays
-    /// near `target_daily` regardless of how large the index grows.
+    /// The pass must screen the fetch and ask `content_verdict` before the
+    /// model, and only `Changed` may fall through to it. A source scan, because
+    /// the pass needs a node; the rules themselves are unit-tested above.
     #[test]
-    fn recheck_ceiling_stretches_only_past_the_break_point() {
-        let break_point = (RECHECK_STANDARD_FLOOR_SECS / 86_400) * TARGET_DAILY_RENDERS_STANDARD;
-        assert_eq!(break_point, 560, "test premise: 28 days * 20/day");
+    fn the_recheck_pass_calls_the_model_only_after_a_changed_verdict() {
+        let src = include_str!("main.rs");
+        let production = src.split("\nmod tests").next().unwrap();
+        let pass = &production[production.find("fn run_recheck_pass(").unwrap()..];
+        let pass = &pass[..pass.find("\n}\n").unwrap()];
+        // The indexer's screened fetch, never the raw walk.
+        assert!(pass.contains("fetch_site("));
+        assert!(!pass.contains("get_page_enumerating("));
+        let at = |needle: &str| pass.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let gate = at("fetch_inconclusive(&page)");
+        let verdict = at("content_verdict(");
+        let model = at("describe_llm(");
+        assert!(gate < verdict && verdict < model);
+        assert_eq!(pass.matches("describe_llm(").count(), 1);
+        // Every arm but `Changed` (and a stamped site's baseline) leaves the
+        // iteration.
+        let arms = &pass[verdict..at("ContentVerdict::Baseline | ContentVerdict::Changed => {}")];
+        for arm in [
+            "ContentVerdict::Baseline if !stamped => {",
+            "ContentVerdict::Unchanged => {",
+            "ContentVerdict::ThinRender => {",
+        ] {
+            let body = &arms[arms.find(arm).expect(arm)..];
+            let body = &body[..body.find("\n            }").unwrap()];
+            assert!(body.contains("continue;"), "{arm} must not reach the model");
+        }
+        // Confirmed by a second render, and metered, before the model; a
+        // failed call consumes the change only when the failure would repeat.
+        // Headroom checked before the confirming render; the reservation taken
+        // only after it agrees.
+        assert!(at("if !budget.would_take(&e.locator) {") < at("let confirmed = fetch_site("));
+        assert!(at("if confirmed != Some(print) {") < at("budget.try_take("));
+        assert!(at("budget.try_take(") < model);
+        assert!(pass[model..].contains("let class = classify_llm_failure(&err);"));
+        // An unsure failure is consumed only once the model has answered.
+        assert!(pass[model..].contains("if model_answered {"));
+        // An app site whose placeholder screen is not armed is not compared.
+        assert!(at("!baselines.screened(&slug)") < verdict);
+        // Strikes and stamps happen only after the loop, behind the outage
+        // gate, and an entry already stamped is not stamped again.
+        let after_loop = at("let pass_outage = looks_like_outage(failed, attempted);");
+        let strike = at("schedule.record_unreachable(");
+        let stamp = at("UNREACHABLE_STATUS, None)");
+        assert!(after_loop < at("if in_outage(e) {"));
+        assert!(at("if in_outage(e) {") < strike && strike < stamp);
+        assert_eq!(pass.matches("schedule.record_unreachable(").count(), 1);
+        assert_eq!(pass.matches("UNREACHABLE_STATUS, None)").count(), 1);
+        assert!(pass.contains("&& e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)"));
+        // Every outcome of the model call that would repeat records the
+        // fingerprint: admitted (undescribed until it publishes, then
+        // described), a failure about the text (now or after the pass) and a
+        // refusal (undescribed).
+        assert_eq!(pass[model..].matches("schedule.record_checked(").count(), 1);
         assert_eq!(
-            RecheckTier::Standard.ceiling_secs(break_point as usize),
-            RECHECK_STANDARD_FLOOR_SECS,
-            "at the break point the ceiling is still exactly the fixed floor"
+            pass[model..]
+                .matches("schedule.record_undescribed(")
+                .count(),
+            4
         );
-        assert_eq!(
-            RecheckTier::Standard.ceiling_secs(break_point as usize - 1),
-            RECHECK_STANDARD_FLOOR_SECS,
-            "short of the break point the ceiling must not stretch at all"
-        );
-        let doubled = RecheckTier::Standard.ceiling_secs(break_point as usize * 2);
-        assert!(
-            doubled > RECHECK_STANDARD_FLOOR_SECS,
-            "well past the break point the ceiling MUST stretch, or the sweep's \
-             aggregate volume grows linearly with the index forever"
-        );
-        assert_eq!(
-            doubled,
-            RECHECK_STANDARD_FLOOR_SECS * 2,
-            "and it stretches proportionally: double the population, double the ceiling"
-        );
+        // Only described, unchanged content lifts a stamp.
+        assert!(pass.contains("if stamped && described {"));
     }
 
-    /// High-drift has its OWN target, never the standard one — a large low-risk
-    /// static population must not crowd out checks on the smaller high-risk
-    /// population by inflating a SHARED ceiling.
-    #[test]
-    fn recheck_tiers_do_not_share_a_population_budget() {
-        // A huge standard population must never affect the high-drift ceiling.
-        assert_eq!(
-            RecheckTier::HighDrift.ceiling_secs(1_000_000),
-            RecheckTier::HighDrift
-                .floor_secs()
-                .max((1_000_000 / TARGET_DAILY_RENDERS_HIGHDRIFT) * 86_400),
-            "high-drift's ceiling must be driven by ITS OWN population, not a \
-             combined figure"
-        );
-        assert_ne!(
-            RecheckTier::Standard.start_secs(),
-            RecheckTier::HighDrift.start_secs(),
-            "the two tiers must have independently tunable starting intervals"
-        );
-    }
-
-    #[test]
-    fn recheck_hash_encoding_round_trips() {
-        assert_eq!(decode_recheck_hash(&encode_recheck_hash(None)), None);
-        let print = ThinPrint {
-            visible: 123,
-            hash: 456,
-        };
-        assert_eq!(
-            decode_recheck_hash(&encode_recheck_hash(Some(print))),
-            Some(print)
-        );
-        // Corrupt input reads as absent, never as a wrong (silently trusted) value.
-        for corrupt in ["", "garbage", "1:", ":1", "1:2:3"] {
-            assert_eq!(
-                decode_recheck_hash(corrupt),
-                None,
-                "corrupt recheck hash {corrupt:?} must read as absent, not panic \
-                 or produce a wrong fingerprint"
-            );
+    fn page(rendered: bool, truncated: bool, extra: usize) -> Page {
+        Page {
+            html: String::new(),
+            text: "x".repeat(300),
+            extra_pages: vec![String::new(); extra],
+            extra_texts: vec!["y".repeat(300); extra],
+            truncated,
+            rendered,
         }
     }
 
-    /// A subject the schedule has never seen is NOT due — it must be seeded
-    /// first, at its tier's starting interval, not checked immediately: it was
-    /// just classified fresh by the ordinary crawl.
+    /// A fetch that did not see the real site must not be compared: its text
+    /// differs from a real render of the same, unchanged site.
     #[test]
-    fn recheck_schedule_seeds_new_subjects_due_later_not_now() {
+    fn a_fallback_or_cut_short_fetch_is_inconclusive() {
+        assert_eq!(fetch_inconclusive(&page(true, false, 0)), None);
+        assert_eq!(fetch_inconclusive(&page(true, false, 3)), None);
+        assert_eq!(
+            fetch_inconclusive(&page(false, false, 0)),
+            Some("not rendered")
+        );
+        assert_eq!(
+            fetch_inconclusive(&page(true, true, 2)),
+            Some("walk cut short")
+        );
+        // Even with nothing captured past the entry page: that is a different
+        // text from yesterday's full walk, so it cannot be compared.
+        assert_eq!(
+            fetch_inconclusive(&page(true, true, 0)),
+            Some("walk cut short")
+        );
+    }
+
+    /// Rooms and hand-written app entries are not crawler descriptions; their
+    /// text is maintained elsewhere and their pages are live chat.
+    #[test]
+    fn only_site_entries_are_rechecked() {
+        let json = r#"[
+          {"subject_id":"s","version":1,"locator":"freenet:A/","kind":"Site"},
+          {"subject_id":"r","version":1,"locator":"app:river/R","kind":"Room"},
+          {"subject_id":"a","version":1,"locator":"freenet:B/","kind":"App"},
+          {"subject_id":"x","version":1,"locator":"freenet:C/"}
+        ]"#;
+        let live = parse_live_index(json.as_bytes()).unwrap();
+        let f = TmpFile::new("recheck-kinds");
+        let mut s = RecheckSchedule::load(f.path());
+        // Even if every subject were scheduled, only the Site is selected.
+        for e in &live {
+            s.seed_if_new(&e.subject_id, 0);
+        }
+        let (due, total) = select_due(&live, &s, 0, 100);
+        let ids: Vec<&str> = due.iter().map(|e| e.subject_id.as_str()).collect();
+        assert_eq!(ids, ["s"]);
+        assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn the_live_index_carries_verified_status() {
+        let json = r#"[
+          {"subject_id":"v","version":4,"locator":"freenet:A/","kind":"Site",
+           "verified":{"last_verified_at":1,"status":"unreachable"}},
+          {"subject_id":"n","version":1,"locator":"freenet:B/","kind":"Site","verified":null}
+        ]"#;
+        let live = parse_live_index(json.as_bytes()).unwrap();
+        assert_eq!(live[0].verified_status.as_deref(), Some(UNREACHABLE_STATUS));
+        assert_eq!(live[1].verified_status, None);
+    }
+
+    /// The timer fires once a day with up to an hour of jitter, so the interval
+    /// must be short enough that every subject is due at every firing.
+    #[test]
+    fn a_checked_subject_is_due_at_the_next_daily_firing() {
+        let f = TmpFile::new("recheck-daily");
+        let mut s = RecheckSchedule::load(f.path());
+        let now = 1_000_000;
+        // Worst case: checked an hour late, next firing on time.
+        let next_firing = now + 23 * 3600;
+        s.seed_if_new("sub1", now);
+        s.record_checked("sub1", print(1), now);
+        assert!(!s.is_due("sub1", now), "not due again the same pass");
+        assert!(s.is_due("sub1", next_firing));
+        s.record_unreachable("sub1", now);
+        s.reschedule("sub1", now);
+        assert!(!s.is_due("sub1", now));
+        assert!(s.is_due("sub1", next_firing));
+        let e = s.entries.get("sub1").unwrap();
+        assert_eq!(
+            e.last_content_hash,
+            Some(print(1)),
+            "reschedule keeps the fingerprint"
+        );
+        assert_eq!(e.consecutive_unreachable, 1, "and the strike count");
+        assert_eq!(
+            s.entries.get("sub1").unwrap().current_interval_secs,
+            RECHECK_INTERVAL_SECS,
+            "no backoff: the interval never grows"
+        );
+    }
+
+    /// A subject the schedule has never seen is due at once with no
+    /// fingerprint, so its first check records a baseline.
+    #[test]
+    fn recheck_schedule_seeds_new_subjects_due_now_without_a_fingerprint() {
         let f = TmpFile::new("recheck-seed");
         let mut s = RecheckSchedule::load(f.path());
         let now = 1_000_000;
         assert!(!s.is_due("sub1", now), "an unknown subject must not be due");
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
+        s.seed_if_new("sub1", now);
+        assert!(s.is_due("sub1", now));
+        assert_eq!(s.last_hash("sub1"), None);
+        // Seeding again must be a no-op — it must not reset an existing schedule.
+        s.record_checked("sub1", print(7), now);
+        s.seed_if_new("sub1", now);
+        assert_eq!(s.last_hash("sub1"), Some(print(7)));
         assert!(
             !s.is_due("sub1", now),
-            "freshly seeded must not be immediately due"
-        );
-        assert!(
-            s.is_due("sub1", now + RECHECK_STANDARD_START_SECS),
-            "but must become due once its starting interval has elapsed"
-        );
-        // Seeding again must be a no-op — it must not reset an existing schedule.
-        s.record_unchanged("sub1", RECHECK_STANDARD_FLOOR_SECS, now);
-        let due_before = s.entries.get("sub1").unwrap().next_check_due;
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
-        assert_eq!(
-            s.entries.get("sub1").unwrap().next_check_due,
-            due_before,
-            "seed_if_new must not clobber an already-scheduled subject"
+            "seed_if_new must not clobber a schedule"
         );
     }
 
-    /// An unchanged result doubles the interval, capped at the ceiling; a
-    /// changed result resets it to the tier's starting value — the responsive
-    /// half must not degrade regardless of how far the interval has grown.
-    #[test]
-    fn recheck_unchanged_doubles_capped_and_changed_resets() {
-        let f = TmpFile::new("recheck-backoff");
-        let mut s = RecheckSchedule::load(f.path());
-        let now = 1_000_000;
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
-        let ceiling = RECHECK_STANDARD_FLOOR_SECS;
-
-        s.record_unchanged("sub1", ceiling, now);
-        assert_eq!(
-            s.entries.get("sub1").unwrap().current_interval_secs,
-            RECHECK_STANDARD_START_SECS * 2,
-            "one unchanged check must double the interval"
-        );
-        s.record_unchanged("sub1", ceiling, now);
-        assert_eq!(
-            s.entries.get("sub1").unwrap().current_interval_secs,
-            RECHECK_STANDARD_START_SECS * 4,
-            "and again"
-        );
-        // Doubling forever must stop at the ceiling, not overflow past it.
-        for _ in 0..20 {
-            s.record_unchanged("sub1", ceiling, now);
+    fn site(id: &str) -> LiveEntry {
+        LiveEntry {
+            subject_id: id.into(),
+            version: 1,
+            locator: format!("freenet:{id}/"),
+            kind: Some("Site".into()),
+            verified_status: None,
+            added_at: None,
+            landing_not_general: false,
+            has_adult_sections: false,
         }
-        assert_eq!(
-            s.entries.get("sub1").unwrap().current_interval_secs,
-            ceiling,
-            "the interval must never exceed the population-derived ceiling"
-        );
+    }
 
-        // A CHANGED result resets all the way back down, regardless of how far
-        // the interval had grown.
-        let print = ThinPrint {
-            visible: 1,
+    /// Longest-waiting first, then cut to the cap: the subjects left over are
+    /// the most recently checked, so a cap smaller than the index rotates
+    /// through it instead of starving the same subjects every pass.
+    #[test]
+    fn the_longest_waiting_subjects_are_checked_first() {
+        let live = [site("a"), site("b"), site("c")];
+        let f = TmpFile::new("recheck-order");
+        let mut s = RecheckSchedule::load(f.path());
+        s.seed_if_new("a", 500);
+        s.seed_if_new("b", 100);
+        s.seed_if_new("c", 300);
+        let (due, total) = select_due(&live, &s, 1_000, 2);
+        let ids: Vec<&str> = due.iter().map(|e| e.subject_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["b", "c"],
+            "oldest first, and `a` is what the cap drops"
+        );
+        assert_eq!(total, 3, "the caller is told how many were due in all");
+        // Not yet due is not selected at all.
+        let (due, total) = select_due(&live, &s, 200, 10);
+        assert_eq!(due.len(), 1);
+        assert_eq!(total, 1);
+    }
+
+    /// Only the part of the page the model is given can change the description.
+    #[test]
+    fn the_fingerprint_covers_what_the_model_sees_and_no_more() {
+        let head = "a".repeat(LLM_TEXT_CHARS);
+        assert_eq!(
+            content_print(&format!("{head} tail one")),
+            content_print(&format!("{head} tail two")),
+            "a change past LLM_TEXT_CHARS must not read as a change"
+        );
+        assert_ne!(
+            content_print(&format!("b{head}")),
+            content_print(&format!("c{head}"))
+        );
+        assert_eq!(content_print("short text").visible, 10);
+    }
+
+    /// A good page that renders thin is a bad render, not a change to pay for.
+    #[test]
+    fn a_site_that_renders_thin_after_having_content_is_not_a_change() {
+        let full = ThinPrint {
+            visible: MIN_DESCRIBABLE_CHARS,
             hash: 1,
         };
-        s.record_changed("sub1", RecheckTier::Standard, print, now);
+        let thin = ThinPrint {
+            visible: MIN_DESCRIBABLE_CHARS - 1,
+            hash: 2,
+        };
+        let thinner = ThinPrint {
+            visible: 3,
+            hash: 3,
+        };
         assert_eq!(
-            s.entries.get("sub1").unwrap().current_interval_secs,
-            RECHECK_STANDARD_START_SECS,
-            "a content change must reset to the tier's starting interval, not \
-             merely shrink from wherever it had grown to"
+            content_verdict(Some(full), thin),
+            ContentVerdict::ThinRender
+        );
+        // A thin FIRST render is not a baseline either: the next good render
+        // would read as a paid change.
+        assert_eq!(content_verdict(None, thin), ContentVerdict::ThinRender);
+        assert_eq!(content_verdict(None, full), ContentVerdict::Baseline);
+        // Thin before and thin now, but different: still not describable, so
+        // never a change to pay for.
+        assert_eq!(
+            content_verdict(Some(thin), thinner),
+            ContentVerdict::ThinRender
+        );
+        assert_eq!(content_verdict(Some(thin), thin), ContentVerdict::Unchanged);
+        // Thin to full: a real change, worth describing.
+        assert_eq!(content_verdict(Some(thin), full), ContentVerdict::Changed);
+    }
+
+    /// Only a refusal of the text itself, or output that does not parse,
+    /// consumes a change outright; a 400/422 that does not say why waits on
+    /// the rest of the pass; anything about the connection, the quota or our
+    /// own setup keeps it pending.
+    #[test]
+    fn only_a_failure_about_the_text_consumes_a_change() {
+        use LlmFailure::*;
+        let status = |code: u16| -> anyhow::Error {
+            OpenAiStatus {
+                status: reqwest::StatusCode::from_u16(code).unwrap(),
+                body: "{}".into(),
+            }
+            .into()
+        };
+        let coded = |code: u16, error_code: &str| -> anyhow::Error {
+            OpenAiStatus {
+                status: reqwest::StatusCode::from_u16(code).unwrap(),
+                body: format!(r#"{{"error":{{"code":"{error_code}"}}}}"#),
+            }
+            .into()
+        };
+        assert_eq!(
+            classify_llm_failure(&coded(400, "content_policy_violation")),
+            AboutText
         );
         assert_eq!(
-            s.entries.get("sub1").unwrap().last_content_hash,
-            Some(print)
+            classify_llm_failure(&coded(400, "context_length_exceeded")),
+            AboutText
+        );
+        // A 400 that may be our setup, or says nothing, is unsure.
+        assert_eq!(
+            classify_llm_failure(&coded(400, "unsupported_parameter")),
+            Unsure
+        );
+        assert_eq!(
+            classify_llm_failure(&coded(400, "billing_hard_limit_reached")),
+            Unsure
+        );
+        assert_eq!(classify_llm_failure(&status(400)), Unsure);
+        assert_eq!(classify_llm_failure(&status(422)), Unsure);
+        // A text code on a status that is not about the request does not count.
+        assert_eq!(
+            classify_llm_failure(&coded(500, "content_policy_violation")),
+            Ours
+        );
+        for pending in [401, 403, 404, 408, 413, 429, 500, 503] {
+            assert_eq!(
+                classify_llm_failure(&status(pending)),
+                Ours,
+                "{pending} must leave the change pending"
+            );
+        }
+        assert_eq!(
+            classify_llm_failure(&anyhow!("no content in openai response")),
+            AboutText
+        );
+        let parse = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        assert_eq!(
+            classify_llm_failure(&anyhow::Error::from(parse).context("llm json parse")),
+            AboutText
+        );
+        // Wrapped in context, as `describe_llm`'s callers see it.
+        assert_eq!(
+            classify_llm_failure(&status(401).context("describing")),
+            Ours
+        );
+        // Display is unchanged from the old `bail!`, which logs and the
+        // decision log quote.
+        assert_eq!(
+            status(429).to_string(),
+            "openai http 429 Too Many Requests: {}"
+        );
+    }
+
+    #[test]
+    fn an_app_is_its_own_outage_group() {
+        assert_eq!(outage_group("app:delta/AWPjDQdKey"), "delta");
+        assert_eq!(outage_group("app:river/R"), "river");
+        assert_eq!(outage_group("freenet:ABC/"), "freenet");
+    }
+
+    #[test]
+    fn an_unprobed_or_failed_app_screen_is_not_screened() {
+        let mut b = AppBaselines::default();
+        assert!(!b.screened("delta"), "never probed");
+        b.by_slug.insert("delta".into(), None);
+        assert!(!b.screened("delta"), "probe failed");
+        b.by_slug.insert("delta".into(), Some("placeholder".into()));
+        assert!(b.screened("delta"));
+    }
+
+    #[test]
+    fn mostly_failed_fetches_look_like_our_outage() {
+        assert!(!looks_like_outage(0, 0));
+        assert!(!looks_like_outage(3, 3), "too few to judge");
+        assert!(looks_like_outage(3, 4));
+        assert!(!looks_like_outage(2, 4), "half failing is not most");
+        assert!(!looks_like_outage(5, 138));
+        assert!(looks_like_outage(138, 138));
+    }
+
+    /// A placeholder or cut-short walk is "not seen", never a strike.
+    #[test]
+    fn screened_refusals_are_inconclusive_and_other_errors_are_not() {
+        assert!(refusal_inconclusive(&PlaceholderPage.into()).is_some());
+        assert!(refusal_inconclusive(&TruncatedWalk.into()).is_some());
+        let wrapped = anyhow::Error::from(PlaceholderPage).context("rendering");
+        assert!(refusal_inconclusive(&wrapped).is_some());
+        assert!(refusal_inconclusive(&anyhow!("connection refused")).is_none());
+    }
+
+    /// A deadline the old backoff wrote weeks out is pulled in to the daily
+    /// cadence on load, keeping the fingerprint.
+    #[test]
+    fn a_legacy_backoff_deadline_is_clamped_on_load() {
+        let f = TmpFile::new("recheck-legacy");
+        let checked = 1_000_000u64;
+        fs::write(
+            f.path(),
+            format!(
+                "sub1\t{}\t{}\tp2:42:99\t{checked}\t0\n",
+                checked + 28 * 86_400,
+                28 * 86_400
+            ),
+        )
+        .unwrap();
+        let s = RecheckSchedule::load(f.path());
+        assert!(s.is_due("sub1", checked + RECHECK_INTERVAL_SECS));
+        assert_eq!(
+            s.last_hash("sub1"),
+            Some(ThinPrint {
+                visible: 42,
+                hash: 99
+            })
         );
     }
 
@@ -11844,18 +12586,29 @@ mod tests {
         let f = TmpFile::new("recheck-unreachable");
         let mut s = RecheckSchedule::load(f.path());
         let now = 1_000_000;
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
+        s.seed_if_new("sub1", now);
 
         assert!(!s.record_unreachable("sub1", now), "strike 1 of 3");
         assert!(!s.record_unreachable("sub1", now), "strike 2 of 3");
         // A successful check between misses must clear the streak.
-        s.record_unchanged("sub1", RECHECK_STANDARD_FLOOR_SECS, now);
+        s.record_checked("sub1", print(1), now);
         assert_eq!(s.entries.get("sub1").unwrap().consecutive_unreachable, 0);
         assert!(!s.record_unreachable("sub1", now), "strike 1 of 3, again");
         assert!(!s.record_unreachable("sub1", now), "strike 2 of 3, again");
         assert!(
             s.record_unreachable("sub1", now),
             "the THIRD consecutive miss must trip the threshold"
+        );
+        // Any answer breaks the run, even one whose content was not recorded.
+        s.answered("sub1");
+        assert!(
+            !s.record_unreachable("sub1", now),
+            "strike 1 of 3 after an answer"
+        );
+        assert_eq!(
+            s.last_hash("sub1"),
+            Some(print(1)),
+            "answered keeps the fingerprint"
         );
     }
 
@@ -11867,8 +12620,8 @@ mod tests {
         let f = TmpFile::new("recheck-prune");
         let mut s = RecheckSchedule::load(f.path());
         let now = 1_000_000;
-        s.seed_if_new("sub1", RecheckTier::Standard, now);
-        s.seed_if_new("sub2", RecheckTier::Standard, now);
+        s.seed_if_new("sub1", now);
+        s.seed_if_new("sub2", now);
         s.prune_to(&["sub1".to_string()].into_iter().collect());
         assert!(s.entries.contains_key("sub1"));
         assert!(!s.entries.contains_key("sub2"), "sub2 must be pruned");
@@ -11882,17 +12635,21 @@ mod tests {
         {
             let mut s = RecheckSchedule::load(f.path());
             let now = 1_000_000;
-            s.seed_if_new("sub1", RecheckTier::HighDrift, now);
-            let print = ThinPrint {
-                visible: 42,
-                hash: 99,
-            };
-            s.record_changed("sub1", RecheckTier::HighDrift, print, now);
+            s.seed_if_new("sub1", now);
+            s.record_checked(
+                "sub1",
+                ThinPrint {
+                    visible: 42,
+                    hash: 99,
+                },
+                now,
+            );
             assert!(s.save());
         }
         let reloaded = RecheckSchedule::load(f.path());
         let e = reloaded.entries.get("sub1").expect("must survive a reload");
-        assert_eq!(e.current_interval_secs, RECHECK_HIGHDRIFT_START_SECS);
+        assert_eq!(e.current_interval_secs, RECHECK_INTERVAL_SECS);
+        assert_eq!(e.next_check_due, 1_000_000 + RECHECK_INTERVAL_SECS);
         assert_eq!(
             e.last_content_hash,
             Some(ThinPrint {
@@ -11900,6 +12657,32 @@ mod tests {
                 hash: 99
             })
         );
+    }
+
+    #[test]
+    fn recheck_hash_encoding_round_trips() {
+        assert_eq!(decode_recheck_hash(&encode_recheck_hash(None, true)), None);
+        let print = ThinPrint {
+            visible: 123,
+            hash: 456,
+        };
+        for described in [true, false] {
+            assert_eq!(
+                decode_recheck_hash(&encode_recheck_hash(Some(print), described)),
+                Some((print, described))
+            );
+        }
+        // Corrupt input reads as absent, never as a wrong (silently trusted) value.
+        // An untagged (pre-`content_print`) fingerprint reads as absent too.
+        assert_eq!(decode_recheck_hash("123:456"), None);
+        for corrupt in ["", "-", "garbage", "p2:1:", "p2::1", "p2:1:2:3", "1:2:3"] {
+            assert_eq!(
+                decode_recheck_hash(corrupt),
+                None,
+                "corrupt recheck hash {corrupt:?} must read as absent, not panic \
+                 or produce a wrong fingerprint"
+            );
+        }
     }
 
     /// A line with a corrupt field must be dropped entirely, not partially
@@ -12773,6 +13556,34 @@ mod tests {
             host_bucket(&format!("freenet:{ID}")),
             format!("freenet:{ID}")
         );
+    }
+
+    /// `would_take` answers exactly what `try_take` would, so the recheck can
+    /// skip its confirming render for a reservation that would be refused.
+    #[test]
+    fn would_take_predicts_try_take() {
+        let f = TmpFile::new("would-take");
+        let mut ledger = SpendLedger::load(f.path(), now_secs());
+        // Run cap 3, host share 2.
+        let mut b = call_budget(&mut ledger, 3, 1000, 2);
+        let host = fid(1);
+        let other = fid(2);
+        for loc in [
+            format!("freenet:{host}/a"),
+            format!("freenet:{host}/b"),
+            format!("freenet:{host}/c"),
+            format!("freenet:{other}/a"),
+            format!("freenet:{other}/b"),
+        ] {
+            let predicted = b.would_take(&loc);
+            let granted = b.try_take(&loc).is_ok();
+            assert_eq!(predicted, granted, "{loc}");
+            if granted {
+                b.settle(None);
+            }
+        }
+        // Host share refused the third from `host`; the run cap the last.
+        assert_eq!(b.attempts, 3);
     }
 
     #[test]
