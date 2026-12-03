@@ -6363,9 +6363,9 @@ enum LlmFailure {
     /// refused the input itself (400/422 with a code in `TEXT_ERROR_CODES`), or
     /// answered and its output did not parse. The change is consumed.
     AboutText,
-    /// A 400/422 with a code that does not say. It may be the page, or our own
-    /// setup (a parameter the configured model does not take, a billing
-    /// limit). Kept pending, and decided at the end of the pass: if another
+    /// A 400/422 whose code is in neither `TEXT_ERROR_CODES` nor
+    /// `SETUP_ERROR_CODES`, or that has none. It may be the page or our own
+    /// setup. Kept pending, and decided at the end of the pass: if another
     /// description succeeded, the setup works and it was the page.
     Unsure,
     /// Anything else: no answer, a rate limit or quota, a server error, a
@@ -6390,10 +6390,10 @@ fn classify_llm_failure(e: &anyhow::Error) -> LlmFailure {
         let code = serde_json::from_str::<serde_json::Value>(&s.body)
             .ok()
             .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
-        return if code.is_some_and(|c| TEXT_ERROR_CODES.contains(&c.as_str())) {
-            LlmFailure::AboutText
-        } else {
-            LlmFailure::Unsure
+        return match code.as_deref() {
+            Some(c) if TEXT_ERROR_CODES.contains(&c) => LlmFailure::AboutText,
+            Some(c) if SETUP_ERROR_CODES.contains(&c) => LlmFailure::Ours,
+            _ => LlmFailure::Unsure,
         };
     }
     if e.chain()
@@ -6413,6 +6413,20 @@ const TEXT_ERROR_CODES: &[&str] = &[
     "context_length_exceeded",
     "string_above_max_length",
     "invalid_prompt",
+];
+
+/// OpenAI error codes, sent with a 400, that are about OUR setup or spend:
+/// `Ours`, never `Unsure`. This matters most for a limit reached partway
+/// through a pass: an `Unsure` failure is consumed when the model described
+/// something else in the pass, and an earlier success would wrongly vouch for
+/// a failure that is really the account running out.
+const SETUP_ERROR_CODES: &[&str] = &[
+    "billing_hard_limit_reached",
+    "insufficient_quota",
+    "invalid_api_key",
+    "model_not_found",
+    "unsupported_parameter",
+    "unsupported_value",
 ];
 
 /// True if this error is a DETERMINISTIC refusal, so retrying it cannot help and
@@ -12471,15 +12485,12 @@ mod tests {
             classify_llm_failure(&coded(400, "context_length_exceeded")),
             AboutText
         );
-        // A 400 that may be our setup, or says nothing, is unsure.
-        assert_eq!(
-            classify_llm_failure(&coded(400, "unsupported_parameter")),
-            Unsure
-        );
-        assert_eq!(
-            classify_llm_failure(&coded(400, "billing_hard_limit_reached")),
-            Unsure
-        );
+        // A 400 naming our setup or spend is ours, even mid-pass after a
+        // success; one that says nothing we recognise is unsure.
+        for setup in SETUP_ERROR_CODES {
+            assert_eq!(classify_llm_failure(&coded(400, setup)), Ours, "{setup}");
+        }
+        assert_eq!(classify_llm_failure(&coded(400, "something_new")), Unsure);
         assert_eq!(classify_llm_failure(&status(400)), Unsure);
         assert_eq!(classify_llm_failure(&status(422)), Unsure);
         // A text code on a status that is not about the request does not count.
