@@ -4856,11 +4856,14 @@ impl RecheckSchedule {
         }
     }
 
-    /// Take back one strike: the miss it counted turned out to be ours.
-    fn forgive_strike(&mut self, subject: &str) {
+    /// The site answered: whatever became of its content, it is not gone, so
+    /// any run of misses is broken.
+    fn answered(&mut self, subject: &str) {
         if let Some(e) = self.entries.get_mut(subject) {
-            e.consecutive_unreachable = e.consecutive_unreachable.saturating_sub(1);
-            self.dirty = true;
+            if e.consecutive_unreachable != 0 {
+                e.consecutive_unreachable = 0;
+                self.dirty = true;
+            }
         }
     }
 
@@ -4939,6 +4942,9 @@ enum ContentVerdict {
     Changed,
 }
 
+/// A thin render with no fingerprint is not a baseline either, so a site that is
+/// always thin is never compared; it shows only as an inconclusive count (#97).
+///
 /// A first sighting is a baseline, not a change. There is nothing to compare
 /// against, so the description published when the site was indexed is taken as
 /// current. Treating it as a change would re-describe the whole index the day
@@ -5080,9 +5086,9 @@ fn run_recheck_pass(
     let mut restored = 0usize;
     let mut skipped_no_key = 0usize;
     let mut skipped_no_budget = 0usize;
-    // Stamped after the loop, once the pass can tell an outage of its own from
-    // sites that are really gone. See `looks_like_outage`.
-    let mut to_stamp: Vec<&LiveEntry> = Vec::new();
+    // Misses become strikes (and stamps) after the loop, once the pass can tell
+    // an outage of its own from sites that are really gone. See
+    // `looks_like_outage`.
     let mut failures: Vec<&LiveEntry> = Vec::new();
     // Per outage group: (failed, attempted).
     let mut groups: HashMap<&str, (usize, usize)> = HashMap::new();
@@ -5107,9 +5113,9 @@ fn run_recheck_pass(
                      landing and adult-sections flags, not the model) — flagging",
                     e.subject_id
                 );
-                schedule.reschedule(&e.subject_id, now);
                 flagged += 1;
             }
+            schedule.reschedule(&e.subject_id, now);
             continue;
         }
         // An app the registry does not know (or a registry that failed to load)
@@ -5139,17 +5145,12 @@ fn run_recheck_pass(
                     inconclusive += 1;
                 } else {
                     eprintln!("  recheck: {} unreachable ({err:#})", e.subject_id);
+                    // Not a strike yet: whether this miss is the site's or an
+                    // outage of ours is only known once the pass is over.
                     failures.push(e);
                     let g = groups.entry(outage_group(&e.locator)).or_default();
                     g.0 += 1;
                     g.1 += 1;
-                    // Already on record from an earlier pass: stamping it again
-                    // would mint a signed version every day the site stays down.
-                    if schedule.record_unreachable(&e.subject_id, now)
-                        && e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)
-                    {
-                        to_stamp.push(e);
-                    }
                 }
                 schedule.reschedule(&e.subject_id, now);
                 continue;
@@ -5179,29 +5180,41 @@ fn run_recheck_pass(
                 continue;
             }
         }
-        // It answered: a success for the outage gate, whatever the content.
+        // It answered: a success for the outage gate, whatever the content, and
+        // the end of any run of misses.
         groups.entry(outage_group(&e.locator)).or_default().1 += 1;
+        schedule.answered(&e.subject_id);
+        checked += 1;
+        // The version this subject's next write must name: `atlasctl update`
+        // mints `cur_version + 1`.
+        let mut version = e.version;
+        // A standing "unreachable" stamp is now wrong, whatever the content
+        // turns out to be.
+        if e.verified_status.as_deref() == Some(UNREACHABLE_STATUS) {
+            match recheck_update(cli, &e.subject_id, version, "live", None) {
+                Ok(()) => {
+                    version += 1;
+                    restored += 1;
+                }
+                Err(err) => eprintln!(
+                    "  recheck: {} answered but could not be restored to live ({err:#})",
+                    e.subject_id
+                ),
+            }
+        }
         // Same widened view `index_page` classifies from, so a re-checked
         // resource is judged by the identical rule a freshly-discovered one is.
         let body = page.text_for_classification();
         let print = content_print(&body);
         let visible = print.visible;
-        // It answered. A standing "unreachable" stamp is now wrong; a correction
-        // below writes `live` itself, so only the no-correction arms restore it,
-        // keeping each pass to one signed write per subject.
-        let restore = e.verified_status.as_deref() == Some(UNREACHABLE_STATUS);
         match content_verdict(schedule.last_hash(&e.subject_id), print) {
             ContentVerdict::Baseline | ContentVerdict::Unchanged => {
-                checked += 1;
                 if schedule.last_hash(&e.subject_id).is_none() {
                     baselined += 1;
                 } else {
                     unchanged += 1;
                 }
                 schedule.record_checked(&e.subject_id, print, now);
-                if restore && recheck_update(cli, &e.subject_id, e.version, "live", None).is_ok() {
-                    restored += 1;
-                }
                 continue;
             }
             ContentVerdict::ThinRender => {
@@ -5216,31 +5229,10 @@ fn run_recheck_pass(
             }
             ContentVerdict::Changed => {}
         }
-        checked += 1;
-        // Content differs from the last check. Too thin to safely classify at
-        // all (and it was thin before, or `ThinRender` would have caught it) is
-        // worth a curator's look rather than a silent LLM guess on ~nothing.
-        // Nothing was spent, so the change is consumed only once the flag is on
-        // record; otherwise it stays pending and is retried.
-        if visible < MIN_DESCRIBABLE_CHARS {
-            if decisions.record(
-                &e.locator,
-                Outcome::FlaggedOnRecheck,
-                &format!("content changed and is too thin to classify ({visible} chars)"),
-                now,
-            ) {
-                eprintln!(
-                    "  recheck: {} changed and is too thin to classify ({visible} chars) \
-                     — flagging for review",
-                    e.subject_id
-                );
-                schedule.record_checked(&e.subject_id, print, now);
-                flagged += 1;
-            } else {
-                schedule.reschedule(&e.subject_id, now);
-            }
-            continue;
-        }
+        // `Changed` is never thin: a thin render is `ThinRender` whatever came
+        // before (no fingerprint is ever recorded from a thin one), so what
+        // reaches the model is always describable.
+        debug_assert!(visible >= MIN_DESCRIBABLE_CHARS);
         // No key, or no budget: the fingerprint is NOT recorded, so the change
         // is still pending and the next pass sees it again. Rescheduled all the
         // same, so a backlog of changes waiting for headroom cannot hold the
@@ -5250,6 +5242,13 @@ fn run_recheck_pass(
             skipped_no_key += 1;
             continue;
         };
+        // Same budget the ordinary crawl uses. Taken before the confirming
+        // render below, so an exhausted budget does not also cost that render.
+        if budget.try_take(&e.locator).is_err() {
+            schedule.reschedule(&e.subject_id, now);
+            skipped_no_budget += 1;
+            continue;
+        }
         // Confirm before paying: render again and require the same fingerprint.
         // A page that flaps between two texts (a loading shell on one render,
         // the content on the next) would otherwise buy a description, and a
@@ -5260,6 +5259,8 @@ fn run_recheck_pass(
             .filter(|p| fetch_inconclusive(p).is_none())
             .map(|p| content_print(&p.text_for_classification()));
         if confirmed != Some(print) {
+            // Nothing was called: release the reservation in full.
+            budget.settle(None);
             eprintln!(
                 "  recheck: {} inconclusive (changed, but a second render did not \
                  match) — nothing recorded",
@@ -5269,21 +5270,15 @@ fn run_recheck_pass(
             inconclusive += 1;
             continue;
         }
-        // Same budget the ordinary crawl uses.
-        if budget.try_take(&e.locator).is_err() {
-            schedule.reschedule(&e.subject_id, now);
-            skipped_no_budget += 1;
-            continue;
-        }
         let mut usage: Option<Usage> = None;
         let desc_result = describe_llm(&client, k, &model, &e.locator, &body, &mut usage);
-        let billed = usage.is_some();
         budget.settle(usage.map(|u| prices.cost(&u)));
-        // From here on, every outcome records the fingerprint once the call was
-        // billed. A failure on the same text (a refused request, unparseable
-        // output, a rejected update) would fail the same way tomorrow, and
-        // leaving the subject "changed" would buy it again every day. What was
-        // lost goes to the decision log for a curator instead.
+        // From here on, an outcome that would repeat on the same text records
+        // the fingerprint: a refused request, unparseable output, a rejected
+        // update. Leaving the subject "changed" would buy it again every day;
+        // what was lost goes to the decision log for a curator instead. A
+        // transient failure (no answer, rate limit, server error) leaves the
+        // change pending, so a rename seen on a bad day is not lost.
         let desc = match desc_result {
             Ok(d) => d,
             Err(err) => {
@@ -5291,7 +5286,9 @@ fn run_recheck_pass(
                     "  recheck: {} reclassification failed ({err:#})",
                     e.subject_id
                 );
-                if billed {
+                if llm_failure_is_transient(&err) {
+                    schedule.reschedule(&e.subject_id, now);
+                } else {
                     schedule.record_checked(&e.subject_id, print, now);
                     schedule.save();
                     if decisions.record(
@@ -5314,13 +5311,11 @@ fn run_recheck_pass(
                 // publish the same change again.
                 schedule.record_checked(&e.subject_id, print, now);
                 schedule.save();
-                match recheck_update(cli, &e.subject_id, e.version, "live", Some(&desc)) {
-                    Ok(()) => {
-                        corrected += 1;
-                        if restore {
-                            restored += 1;
-                        }
-                    }
+                // Known window: killed between this save and the publish, the
+                // change is consumed unpublished. Publishing first instead
+                // would pay for it twice; this order never does.
+                match recheck_update(cli, &e.subject_id, version, "live", Some(&desc)) {
+                    Ok(()) => corrected += 1,
                     Err(err) => {
                         eprintln!(
                             "  recheck: {} correction did not publish ({err:#}) — \
@@ -5371,49 +5366,57 @@ fn run_recheck_pass(
                 ) {
                     eprintln!(
                         "  recheck: {} would now be refused ({}) — leaving \
-                                 published, flagging for review",
+                         published, flagging for review",
                         e.subject_id,
                         outcome.token()
                     );
                     flagged += 1;
+                } else {
+                    eprintln!(
+                        "  recheck: {} would now be refused ({}), but the flag could \
+                         not be recorded",
+                        e.subject_id,
+                        outcome.token()
+                    );
                 }
             }
         }
     }
 
-    // Unreachable stamps, unless this pass looks like an outage of our own:
-    // across the whole pass, or within the stamped site's own group (one app
-    // down while the rest of the network answers). Withheld stamps are not
-    // lost for a site that is really gone: it fails again on later passes.
-    let failed = failures.len();
-    let pass_outage = looks_like_outage(failed, checked + failed);
+    // Misses, now that the pass is over: an outage of our own (across the
+    // whole pass, or within one app's group while the rest of the network
+    // answers) is no evidence about any one site, so its misses are not
+    // strikes. Otherwise each miss is a strike, and the third in a row stamps
+    // the entry, unless it is already on record (stamping again would mint a
+    // signed version every day the site stays down).
+    let (failed, attempted) = groups
+        .values()
+        .fold((0, 0), |(f, a), &(gf, ga)| (f + gf, a + ga));
+    let pass_outage = looks_like_outage(failed, attempted);
     let in_outage = |e: &LiveEntry| {
         pass_outage
             || groups
                 .get(outage_group(&e.locator))
                 .is_some_and(|&(f, a)| looks_like_outage(f, a))
     };
-    // An outage day is no evidence about any one site: take back the strike
-    // each such failure earned, or a site that failed through it would be
-    // stamped on its first ordinary miss afterwards.
-    for e in &failures {
+    let mut withheld = 0usize;
+    for e in failures {
         if in_outage(e) {
-            schedule.forgive_strike(&e.subject_id);
+            withheld += 1;
+            continue;
         }
-    }
-    let (withheld, to_stamp): (Vec<&LiveEntry>, Vec<&LiveEntry>) =
-        to_stamp.into_iter().partition(|e| in_outage(e));
-    if !withheld.is_empty() {
-        eprintln!(
-            "warn: recheck: not stamping {} entries unreachable — their failures look \
-             like an outage here (or of their app), not sites going away",
-            withheld.len()
-        );
-    }
-    for e in to_stamp {
-        if recheck_update(cli, &e.subject_id, e.version, UNREACHABLE_STATUS, None).is_ok() {
+        if schedule.record_unreachable(&e.subject_id, now)
+            && e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)
+            && recheck_update(cli, &e.subject_id, e.version, UNREACHABLE_STATUS, None).is_ok()
+        {
             unreachable_marked += 1;
         }
+    }
+    if withheld > 0 {
+        eprintln!(
+            "warn: recheck: {withheld} failures look like an outage here (or of their \
+             app), not sites going away — not counted as strikes"
+        );
     }
 
     if !schedule.save() {
@@ -6223,6 +6226,38 @@ impl std::fmt::Display for UnresolvableApp {
 }
 
 impl std::error::Error for UnresolvableApp {}
+
+/// OpenAI answered with a non-success status. Typed so the recheck sweep can
+/// tell a refusal that would repeat on the same text from one that will not.
+#[derive(Debug)]
+struct OpenAiStatus {
+    status: reqwest::StatusCode,
+    body: String,
+}
+
+impl std::fmt::Display for OpenAiStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "openai http {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for OpenAiStatus {}
+
+/// Whether a failed description is worth retrying on the same text: the
+/// request never got an answer (connection, timeout, an unreadable body), or
+/// OpenAI turned it away for now (rate limit, server error). Anything else (a
+/// 4xx refusal, output that does not parse) would fail the same way again.
+///
+/// Not "was it billed": `describe_llm` records an estimated usage before it
+/// sends, so a request that never left the machine still looks billed.
+fn llm_failure_is_transient(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>().is_some()
+            || c.downcast_ref::<OpenAiStatus>().is_some_and(|s| {
+                s.status == reqwest::StatusCode::TOO_MANY_REQUESTS || s.status.is_server_error()
+            })
+    })
+}
 
 /// True if this error is a DETERMINISTIC refusal, so retrying it cannot help and
 /// charging it an attempt would eventually blacklist a page for good.
@@ -7949,7 +7984,11 @@ fn describe_llm(
         *usage = Some(measured);
     }
     if !status.is_success() {
-        bail!("openai http {status}: {}", json);
+        return Err(OpenAiStatus {
+            status,
+            body: json.to_string(),
+        }
+        .into());
     }
     let content = json["choices"][0]["message"]["content"]
         .as_str()
@@ -12001,25 +12040,27 @@ mod tests {
             assert!(body.contains("continue;"), "{arm} must not reach the model");
         }
         // Confirmed by a second render, and metered, before the model; a
-        // failure records the fingerprint only when the call was billed.
-        assert!(at("let confirmed = fetch_site(") < at("budget.try_take("));
-        assert!(at("budget.try_take(") < model);
-        assert!(pass[model..].contains("if billed {"));
+        // failed call consumes the change only when the failure would repeat.
+        assert!(at("budget.try_take(") < at("let confirmed = fetch_site("));
+        assert!(at("let confirmed = fetch_site(") < model);
+        // A disagreeing confirmation releases the reservation it took.
+        let mismatch = &pass[at("if confirmed != Some(print) {")..model];
+        assert!(mismatch.contains("budget.settle(None);"));
+        assert!(pass[model..].contains("if llm_failure_is_transient(&err) {"));
         // An app site whose placeholder screen is not armed is not compared.
         assert!(at("!baselines.screened(&slug)") < verdict);
-        // Stamps are deferred past the loop and gated on the outage check, and
-        // an entry already stamped is not queued again.
-        assert!(pass.contains("&& e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)"));
-        let gate = at("to_stamp.into_iter().partition(|e| in_outage(e))");
+        // Strikes and stamps happen only after the loop, behind the outage
+        // gate, and an entry already stamped is not stamped again.
+        let after_loop = at("let pass_outage = looks_like_outage(failed, attempted);");
+        let strike = at("schedule.record_unreachable(");
         let stamp = at("UNREACHABLE_STATUS, None)");
-        assert!(
-            gate < stamp,
-            "the unreachable stamp must sit behind the outage gate"
-        );
+        assert!(after_loop < at("if in_outage(e) {"));
+        assert!(at("if in_outage(e) {") < strike && strike < stamp);
+        assert_eq!(pass.matches("schedule.record_unreachable(").count(), 1);
         assert_eq!(pass.matches("UNREACHABLE_STATUS, None)").count(), 1);
-        // Once billed, every outcome records the fingerprint: count the
-        // record_checked calls after the model call against its outcome arms
-        // (failed call, admitted, refused).
+        assert!(pass.contains("&& e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)"));
+        // Every outcome of the model call that would repeat records the
+        // fingerprint: a deterministic failure, admitted, refused.
         assert_eq!(pass[model..].matches("schedule.record_checked(").count(), 3);
     }
 
@@ -12229,6 +12270,37 @@ mod tests {
         assert_eq!(content_verdict(Some(thin), full), ContentVerdict::Changed);
     }
 
+    /// No answer, a rate limit or a server error leaves a change pending; a
+    /// refusal or bad output would repeat, so it consumes it.
+    #[test]
+    fn only_a_failure_that_would_repeat_consumes_a_change() {
+        let status = |code: u16| -> anyhow::Error {
+            OpenAiStatus {
+                status: reqwest::StatusCode::from_u16(code).unwrap(),
+                body: "{}".into(),
+            }
+            .into()
+        };
+        assert!(llm_failure_is_transient(&status(429)));
+        assert!(llm_failure_is_transient(&status(500)));
+        assert!(llm_failure_is_transient(&status(503)));
+        assert!(!llm_failure_is_transient(&status(400)));
+        assert!(!llm_failure_is_transient(&status(401)));
+        assert!(!llm_failure_is_transient(&anyhow!(
+            "no content in openai response"
+        )));
+        let parse = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        assert!(!llm_failure_is_transient(
+            &anyhow::Error::from(parse).context("llm json parse")
+        ));
+        // Display is unchanged from the old `bail!`, which logs and the
+        // decision log quote.
+        assert_eq!(
+            status(429).to_string(),
+            "openai http 429 Too Many Requests: {}"
+        );
+    }
+
     #[test]
     fn an_app_is_its_own_outage_group() {
         assert_eq!(outage_group("app:delta/AWPjDQdKey"), "delta");
@@ -12312,14 +12384,16 @@ mod tests {
             s.record_unreachable("sub1", now),
             "the THIRD consecutive miss must trip the threshold"
         );
-        // A miss forgiven (our outage) no longer counts toward the threshold.
-        s.forgive_strike("sub1");
-        assert!(s.record_unreachable("sub1", now), "back to the third");
-        s.forgive_strike("sub1");
-        s.forgive_strike("sub1");
+        // Any answer breaks the run, even one whose content was not recorded.
+        s.answered("sub1");
         assert!(
             !s.record_unreachable("sub1", now),
-            "two forgiven: strike 2 of 3"
+            "strike 1 of 3 after an answer"
+        );
+        assert_eq!(
+            s.last_hash("sub1"),
+            Some(print(1)),
+            "answered keeps the fingerprint"
         );
     }
 
