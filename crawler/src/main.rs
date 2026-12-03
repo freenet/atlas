@@ -5343,7 +5343,7 @@ fn run_recheck_pass(
         // update. Leaving the subject "changed" would buy it again every day;
         // what was lost goes to the decision log for a curator instead. Any
         // other failure leaves the change pending (see
-        // `llm_failure_is_about_the_text`), so a rename seen on a bad day, or
+        // `classify_llm_failure`), so a rename seen on a bad day, or
         // while the key is broken, is not lost.
         let desc = match desc_result {
             Ok(d) => {
@@ -6368,7 +6368,8 @@ enum LlmFailure {
     /// setup. Kept pending, and decided at the end of the pass: if another
     /// description succeeded, the setup works and it was the page.
     Unsure,
-    /// Anything else: no answer, a rate limit or quota, a server error, a
+    /// A 400/422 with a code in `SETUP_ERROR_CODES`, or anything else: no
+    /// answer, a rate limit or quota, a server error, a
     /// revoked key (401/403), a mistyped model (404), a body we could not read.
     /// Kept pending, and the pass stops calling the model. Consuming a change
     /// on one of those loses it for good, which is how a rename goes missing.
@@ -6415,7 +6416,7 @@ const TEXT_ERROR_CODES: &[&str] = &[
     "invalid_prompt",
 ];
 
-/// OpenAI error codes, sent with a 400, that are about OUR setup or spend:
+/// OpenAI error codes about OUR setup or spend, if one arrives with a 400/422:
 /// `Ours`, never `Unsure`. This matters most for a limit reached partway
 /// through a pass: an `Unsure` failure is consumed when the model described
 /// something else in the pass, and an earlier success would wrongly vouch for
