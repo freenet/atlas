@@ -5138,6 +5138,11 @@ fn run_recheck_pass(
     // changes pending rather than calling (and reserving budget for) a model
     // that is not answering.
     let mut llm_unavailable = false;
+    // `LlmFailure::Unsure` failures, decided after the loop, and how many came
+    // in a row (two with no success between stop the model for the pass).
+    let mut unsure: Vec<(&LiveEntry, ThinPrint, String)> = Vec::new();
+    let mut unsure_streak = 0usize;
+    let mut model_answered = false;
     // Misses become strikes (and stamps) after the loop, once the pass can tell
     // an outage of its own from sites that are really gone. See
     // `looks_like_outage`.
@@ -5249,10 +5254,12 @@ fn run_recheck_pass(
         let print = content_print(&body);
         let visible = print.visible;
         match content_verdict(schedule.last_hash(&e.subject_id), print) {
-            ContentVerdict::Baseline => {
-                // Taken as described (the published text is all there is to go
-                // on), but not proof enough to lift a stamp: the site may have
-                // changed while it was down.
+            // A first sighting is taken as described: the published text is all
+            // there is to go on. Not so for a site stamped unreachable, which may
+            // have changed while it was down (or the schedule was lost while it
+            // was): that one is described afresh below, once, and the
+            // correction is what lifts its stamp.
+            ContentVerdict::Baseline if !stamped => {
                 baselined += 1;
                 schedule.record_checked(&e.subject_id, print, now);
                 continue;
@@ -5283,7 +5290,7 @@ fn run_recheck_pass(
                 inconclusive += 1;
                 continue;
             }
-            ContentVerdict::Changed => {}
+            ContentVerdict::Baseline | ContentVerdict::Changed => {}
         }
         // No key, or no budget: the fingerprint is NOT recorded, so the change
         // is still pending and the next pass sees it again. Rescheduled all the
@@ -5339,15 +5346,31 @@ fn run_recheck_pass(
         // `llm_failure_is_about_the_text`), so a rename seen on a bad day, or
         // while the key is broken, is not lost.
         let desc = match desc_result {
-            Ok(d) => d,
+            Ok(d) => {
+                model_answered = true;
+                unsure_streak = 0;
+                d
+            }
             Err(err) => {
                 eprintln!(
                     "  recheck: {} reclassification failed ({err:#})",
                     e.subject_id
                 );
-                if !llm_failure_is_about_the_text(&err) {
+                let class = classify_llm_failure(&err);
+                if class == LlmFailure::Ours {
                     llm_unavailable = true;
                     schedule.reschedule(&e.subject_id, now);
+                } else if class == LlmFailure::Unsure {
+                    // Due a second after the rest of today's batch, so
+                    // tomorrow the others are described first and can show
+                    // whether the setup works, rather than this page failing
+                    // first, every day, ahead of them.
+                    schedule.reschedule(&e.subject_id, now.saturating_add(1));
+                    unsure.push((e, print, format!("{err:#}")));
+                    unsure_streak += 1;
+                    if unsure_streak >= 2 {
+                        llm_unavailable = true;
+                    }
                 } else {
                     schedule.record_undescribed(&e.subject_id, print, now);
                     schedule.save();
@@ -5368,14 +5391,17 @@ fn run_recheck_pass(
             Some(Admission::Admit) | None => {
                 // Persisted BEFORE the publish: a pass killed after the write
                 // would otherwise see the old fingerprint next time, and pay and
-                // publish the same change again.
-                schedule.record_checked(&e.subject_id, print, now);
+                // publish the same change again. Undescribed until the publish
+                // lands, so a kill in between cannot later lift a stamp.
+                schedule.record_undescribed(&e.subject_id, print, now);
                 schedule.save();
                 // Known window: killed between this save and the publish, the
                 // change is consumed unpublished. Publishing first instead
                 // would pay for it twice; this order never does.
                 match recheck_update(cli, &e.subject_id, e.version, "live", Some(&desc)) {
                     Ok(()) => {
+                        schedule.record_checked(&e.subject_id, print, now);
+                        schedule.save();
                         corrected += 1;
                         if stamped {
                             restored += 1;
@@ -5387,7 +5413,6 @@ fn run_recheck_pass(
                              flagging for review",
                             e.subject_id
                         );
-                        schedule.record_undescribed(&e.subject_id, print, now);
                         if decisions.record(
                             &e.locator,
                             Outcome::FlaggedOnRecheck,
@@ -5465,6 +5490,23 @@ fn run_recheck_pass(
                 .get(outage_group(&e.locator))
                 .is_some_and(|&(f, a)| looks_like_outage(f, a))
     };
+    // An unsure failure was about its page if the model described anything
+    // else this pass: the setup works. Consume it then, like any failure about
+    // the text; otherwise it stays pending for a day the model answers.
+    if model_answered {
+        for (e, print, err) in unsure {
+            schedule.record_undescribed(&e.subject_id, print, now);
+            if decisions.record(
+                &e.locator,
+                Outcome::FlaggedOnRecheck,
+                &format!("content changed but re-description failed: {err}"),
+                now,
+            ) {
+                flagged += 1;
+            }
+        }
+        schedule.save();
+    }
     let mut withheld = 0usize;
     for e in failures {
         if in_outage(e) {
@@ -6314,40 +6356,58 @@ impl std::fmt::Display for OpenAiStatus {
 
 impl std::error::Error for OpenAiStatus {}
 
-/// Whether a failed description is about the page TEXT, so retrying the same
-/// text would fail the same way and the change may be consumed: OpenAI refused
-/// the input itself (400/422 with a code in `TEXT_ERROR_CODES`), or answered
-/// and its output did not parse.
-///
-/// Everything else keeps the change pending: no answer, a rate limit or quota,
-/// a server error, and anything about our own setup (a revoked key, 401/403; a
-/// mistyped model, 404) or a body we could not read. Consuming a change on one
-/// of those loses it for good, which is how a rename goes missing. Misjudging
-/// in this direction costs at most one call a pass, because the pass stops
-/// calling the model after such a failure.
+/// What a failed description says about whether the change may be consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LlmFailure {
+    /// About the page TEXT, so the same text would fail the same way: OpenAI
+    /// refused the input itself (400/422 with a code in `TEXT_ERROR_CODES`), or
+    /// answered and its output did not parse. The change is consumed.
+    AboutText,
+    /// A 400/422 with a code that does not say. It may be the page, or our own
+    /// setup (a parameter the configured model does not take, a billing
+    /// limit). Kept pending, and decided at the end of the pass: if another
+    /// description succeeded, the setup works and it was the page.
+    Unsure,
+    /// Anything else: no answer, a rate limit or quota, a server error, a
+    /// revoked key (401/403), a mistyped model (404), a body we could not read.
+    /// Kept pending, and the pass stops calling the model. Consuming a change
+    /// on one of those loses it for good, which is how a rename goes missing.
+    Ours,
+}
+
+/// Classify a failed `describe_llm`.
 ///
 /// Not "was it billed": `describe_llm` records an estimated usage before it
 /// sends, so a request that never left the machine still looks billed.
-fn llm_failure_is_about_the_text(e: &anyhow::Error) -> bool {
+fn classify_llm_failure(e: &anyhow::Error) -> LlmFailure {
     if let Some(s) = e.chain().find_map(|c| c.downcast_ref::<OpenAiStatus>()) {
-        // A 400 is also how OpenAI reports OUR mistakes (a parameter the
-        // configured model does not take, a billing limit), so the status
-        // alone is not enough: only an error code that names the input itself.
+        if !matches!(
+            s.status,
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            return LlmFailure::Ours;
+        }
         let code = serde_json::from_str::<serde_json::Value>(&s.body)
             .ok()
             .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
-        return matches!(
-            s.status,
-            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
-        ) && code.is_some_and(|c| TEXT_ERROR_CODES.contains(&c.as_str()));
+        return if code.is_some_and(|c| TEXT_ERROR_CODES.contains(&c.as_str())) {
+            LlmFailure::AboutText
+        } else {
+            LlmFailure::Unsure
+        };
     }
-    !e.chain()
+    if e.chain()
         .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
+    {
+        LlmFailure::Ours
+    } else {
+        LlmFailure::AboutText
+    }
 }
 
 /// OpenAI error codes that are about the request's TEXT, so the same page would
-/// be refused the same way tomorrow. Any other code, or none, is treated as a
-/// problem on our side and keeps the change pending.
+/// be refused the same way tomorrow. Any other code, or none, is
+/// `LlmFailure::Unsure`.
 const TEXT_ERROR_CODES: &[&str] = &[
     "content_policy_violation",
     "context_length_exceeded",
@@ -12125,10 +12185,11 @@ mod tests {
         let model = at("describe_llm(");
         assert!(gate < verdict && verdict < model);
         assert_eq!(pass.matches("describe_llm(").count(), 1);
-        // Every arm but `Changed` leaves the iteration.
-        let arms = &pass[verdict..at("ContentVerdict::Changed => {}")];
+        // Every arm but `Changed` (and a stamped site's baseline) leaves the
+        // iteration.
+        let arms = &pass[verdict..at("ContentVerdict::Baseline | ContentVerdict::Changed => {}")];
         for arm in [
-            "ContentVerdict::Baseline => {",
+            "ContentVerdict::Baseline if !stamped => {",
             "ContentVerdict::Unchanged => {",
             "ContentVerdict::ThinRender => {",
         ] {
@@ -12143,7 +12204,9 @@ mod tests {
         assert!(at("if !budget.would_take(&e.locator) {") < at("let confirmed = fetch_site("));
         assert!(at("if confirmed != Some(print) {") < at("budget.try_take("));
         assert!(at("budget.try_take(") < model);
-        assert!(pass[model..].contains("if !llm_failure_is_about_the_text(&err) {"));
+        assert!(pass[model..].contains("let class = classify_llm_failure(&err);"));
+        // An unsure failure is consumed only once the model has answered.
+        assert!(pass[model..].contains("if model_answered {"));
         // An app site whose placeholder screen is not armed is not compared.
         assert!(at("!baselines.screened(&slug)") < verdict);
         // Strikes and stamps happen only after the loop, behind the outage
@@ -12157,14 +12220,15 @@ mod tests {
         assert_eq!(pass.matches("UNREACHABLE_STATUS, None)").count(), 1);
         assert!(pass.contains("&& e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)"));
         // Every outcome of the model call that would repeat records the
-        // fingerprint: admitted (described), and a deterministic failure, a
-        // failed publish and a refusal (undescribed).
+        // fingerprint: admitted (undescribed until it publishes, then
+        // described), a failure about the text (now or after the pass) and a
+        // refusal (undescribed).
         assert_eq!(pass[model..].matches("schedule.record_checked(").count(), 1);
         assert_eq!(
             pass[model..]
                 .matches("schedule.record_undescribed(")
                 .count(),
-            3
+            4
         );
         // Only described, unchanged content lifts a stamp.
         assert!(pass.contains("if stamped && described {"));
@@ -12379,10 +12443,12 @@ mod tests {
     }
 
     /// Only a refusal of the text itself, or output that does not parse,
-    /// consumes a change; anything about the connection, the quota or our own
-    /// setup keeps it pending.
+    /// consumes a change outright; a 400/422 that does not say why waits on
+    /// the rest of the pass; anything about the connection, the quota or our
+    /// own setup keeps it pending.
     #[test]
     fn only_a_failure_about_the_text_consumes_a_change() {
+        use LlmFailure::*;
         let status = |code: u16| -> anyhow::Error {
             OpenAiStatus {
                 status: reqwest::StatusCode::from_u16(code).unwrap(),
@@ -12397,46 +12463,51 @@ mod tests {
             }
             .into()
         };
-        assert!(llm_failure_is_about_the_text(&coded(
-            400,
-            "content_policy_violation"
-        )));
-        assert!(llm_failure_is_about_the_text(&coded(
-            400,
-            "context_length_exceeded"
-        )));
-        // A 400 about our setup, or with no code, keeps the change.
-        assert!(!llm_failure_is_about_the_text(&coded(
-            400,
-            "unsupported_parameter"
-        )));
-        assert!(!llm_failure_is_about_the_text(&coded(
-            400,
-            "billing_hard_limit_reached"
-        )));
-        assert!(!llm_failure_is_about_the_text(&status(400)));
+        assert_eq!(
+            classify_llm_failure(&coded(400, "content_policy_violation")),
+            AboutText
+        );
+        assert_eq!(
+            classify_llm_failure(&coded(400, "context_length_exceeded")),
+            AboutText
+        );
+        // A 400 that may be our setup, or says nothing, is unsure.
+        assert_eq!(
+            classify_llm_failure(&coded(400, "unsupported_parameter")),
+            Unsure
+        );
+        assert_eq!(
+            classify_llm_failure(&coded(400, "billing_hard_limit_reached")),
+            Unsure
+        );
+        assert_eq!(classify_llm_failure(&status(400)), Unsure);
+        assert_eq!(classify_llm_failure(&status(422)), Unsure);
         // A text code on a status that is not about the request does not count.
-        assert!(!llm_failure_is_about_the_text(&coded(
-            500,
-            "content_policy_violation"
-        )));
-        for pending in [401, 403, 404, 408, 413, 422, 429, 500, 503] {
-            assert!(
-                !llm_failure_is_about_the_text(&status(pending)),
+        assert_eq!(
+            classify_llm_failure(&coded(500, "content_policy_violation")),
+            Ours
+        );
+        for pending in [401, 403, 404, 408, 413, 429, 500, 503] {
+            assert_eq!(
+                classify_llm_failure(&status(pending)),
+                Ours,
                 "{pending} must leave the change pending"
             );
         }
-        assert!(llm_failure_is_about_the_text(&anyhow!(
-            "no content in openai response"
-        )));
+        assert_eq!(
+            classify_llm_failure(&anyhow!("no content in openai response")),
+            AboutText
+        );
         let parse = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
-        assert!(llm_failure_is_about_the_text(
-            &anyhow::Error::from(parse).context("llm json parse")
-        ));
+        assert_eq!(
+            classify_llm_failure(&anyhow::Error::from(parse).context("llm json parse")),
+            AboutText
+        );
         // Wrapped in context, as `describe_llm`'s callers see it.
-        assert!(!llm_failure_is_about_the_text(
-            &status(401).context("describing")
-        ));
+        assert_eq!(
+            classify_llm_failure(&status(401).context("describing")),
+            Ours
+        );
         // Display is unchanged from the old `bail!`, which logs and the
         // decision log quote.
         assert_eq!(
