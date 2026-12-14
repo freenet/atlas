@@ -203,6 +203,21 @@ pub fn next_entry(
     ch: Option<&Characterization>,
     now: u64,
 ) -> Result<Option<IndexEntry>, String> {
+    next_entry_with_promotion(current, desc, ch, false, now)
+}
+
+/// Like [`next_entry`], additionally handling explicit curator promotion
+/// (`promote_opt_in = true`, clearing `ext.sb = "o"`) and invalidating a
+/// crawler-added opt-in room's one-time safety classification if its owner
+/// renames the room (`class` becomes `None`, hiding the room under safe search
+/// until re-classified).
+pub fn next_entry_with_promotion(
+    current: &IndexEntry,
+    desc: &RoomDescriptor,
+    ch: Option<&Characterization>,
+    promote_opt_in: bool,
+    now: u64,
+) -> Result<Option<IndexEntry>, String> {
     let cv = desc.configuration_version;
     if let Some(stored) = stored_config_version(current) {
         if cv < stored {
@@ -215,7 +230,16 @@ pub fn next_entry(
         Some(c) => (c.text.clone(), Some(c.source)),
         None => (current.snippet.clone(), snippet_source(current)),
     };
-    let ext = ext_for(current.ext.as_ref(), cv, src);
+    let mut ext = ext_for(current.ext.as_ref(), cv, src);
+    if promote_opt_in {
+        ext.remove(EXT_SUBMISSION_BASIS);
+    }
+    let class = if !promote_opt_in && requires_listed_opt_in(current) && current.title != desc.name
+    {
+        None
+    } else {
+        current.class.clone()
+    };
     let live_and_fresh = current.verified.as_ref().is_some_and(|v| {
         v.status.as_str() == VerifyStatus::LIVE
             && now.saturating_sub(v.last_verified_at) < REVERIFY_AFTER_SECS
@@ -223,6 +247,7 @@ pub fn next_entry(
     if current.title == desc.name
         && current.snippet == snippet
         && current.ext.as_ref() == Some(&ext)
+        && current.class == class
         && live_and_fresh
     {
         return Ok(None);
@@ -234,6 +259,7 @@ pub fn next_entry(
             .ok_or("entry version would overflow")?,
         title: desc.name.clone(),
         snippet,
+        class,
         ext: Some(ext),
         verified: Some(verified_live(now)),
         ..current.clone()

@@ -15,7 +15,7 @@ use atlas_rooms::entry::{
     requires_listed_opt_in, EXT_SUBMISSION_BASIS, ROOM_KIND, SUBMISSION_OPT_IN,
 };
 use atlas_rooms::entry::{Characterization, TextSource};
-use atlas_rooms::reconcile::{plan, Action, MintOptions};
+use atlas_rooms::reconcile::{plan_with_promotion, Action, MintOptions};
 use atlas_rooms::search::{find_room, search, RoomFilter, RoomHit};
 use clap::ValueEnum;
 use ed25519_dalek::VerifyingKey;
@@ -233,18 +233,20 @@ pub fn inspect_room_state_for_crawler(
         });
     }
     match inspect_for_crawler(&owner, room_state) {
-        (Decision::Eligible(desc), Some(text)) => Ok(RoomInspectReport::Eligible {
-            owner: canonical_owner,
-            name: desc.name,
-            configuration_version: desc.configuration_version,
-            text,
-        }),
-        (Decision::Eligible(desc), None) => Ok(RoomInspectReport::Eligible {
-            owner: canonical_owner,
-            name: desc.name.clone(),
-            configuration_version: desc.configuration_version,
-            text: format!("River public chat room\nRoom name: {}", desc.name),
-        }),
+        (Decision::Eligible(desc), opt_text) => {
+            let text = opt_text.unwrap_or_else(|| {
+                atlas_rooms::text::redact_invitation_secrets(&format!(
+                    "River public chat room\nRoom name: {}",
+                    desc.name
+                ))
+            });
+            Ok(RoomInspectReport::Eligible {
+                owner: canonical_owner,
+                name: desc.name,
+                configuration_version: desc.configuration_version,
+                text,
+            })
+        }
         (Decision::Excluded(Exclusion::Unverifiable(why), _), _) => {
             bail!("could not verify room state: {why}")
         }
@@ -404,6 +406,26 @@ fn sign_actions(dir: &Path, p: atlas_rooms::reconcile::Plan) -> Result<Vec<Signe
 }
 
 #[allow(clippy::too_many_arguments)]
+fn sync_one_with_policy(
+    dir: &Path,
+    state: &IndexState,
+    owner: &VerifyingKey,
+    room_state: Option<Vec<u8>>,
+    submitted: bool,
+    promote_opt_in: bool,
+    ch: Option<&Characterization>,
+    mint: &MintOptions,
+    now: u64,
+) -> Result<(Vec<SignedRecord>, Vec<String>, String)> {
+    let decision = decision_for_submission(owner, room_state, submitted);
+    let read = describe_read(&decision);
+    let p = plan_with_promotion(state, owner, &decision, ch, mint, promote_opt_in, now)
+        .map_err(|e| anyhow!("{e}"))?;
+    let notes = p.notes.clone();
+    Ok((sign_actions(dir, p)?, notes, read))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_one_with_submission(
     dir: &Path,
     state: &IndexState,
@@ -414,11 +436,9 @@ fn sync_one_with_submission(
     mint: &MintOptions,
     now: u64,
 ) -> Result<(Vec<SignedRecord>, Vec<String>, String)> {
-    let decision = decision_for_submission(owner, room_state, submitted);
-    let read = describe_read(&decision);
-    let p = plan(state, owner, &decision, ch, mint, now).map_err(|e| anyhow!("{e}"))?;
-    let notes = p.notes.clone();
-    Ok((sign_actions(dir, p)?, notes, read))
+    sync_one_with_policy(
+        dir, state, owner, room_state, submitted, false, ch, mint, now,
+    )
 }
 
 #[cfg(test)]
@@ -491,6 +511,36 @@ fn refuse_new_entry_flags_on_existing(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Resolve `(submitted, promote_opt_in)` and stamp `ext.sb = "o"` for `room-add`.
+///
+/// `--require-listed` is strictly for minting a brand-new opt-in entry: running
+/// it against an already-indexed room (for instance, a curator-submitted room
+/// whose owner never set `public_admission`) would evaluate with
+/// `submitted = false` and tombstone the curator's listing.
+fn prepare_room_add_policy(
+    require_listed: bool,
+    existing: Option<&RoomHit>,
+    ext: &mut Option<std::collections::BTreeMap<String, String>>,
+) -> Result<(bool, bool)> {
+    if require_listed {
+        if let Some(hit) = existing {
+            bail!(
+                "room {} is already indexed at {}; --require-listed only mints new opt-in entries",
+                hit.owner_key,
+                hit.subject_id
+            );
+        }
+        ext.get_or_insert_with(Default::default).insert(
+            EXT_SUBMISSION_BASIS.to_string(),
+            SUBMISSION_OPT_IN.to_string(),
+        );
+        Ok((false, false))
+    } else {
+        Ok((true, true))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn room_add(
     cli: &Cli,
     dir: &Path,
@@ -511,18 +561,6 @@ pub async fn room_add(
         .transpose()
         .map_err(|e| anyhow!("{e}"))?;
     let mut ext = next_ext(None, class)?;
-    if require_listed {
-        ext.get_or_insert_with(Default::default).insert(
-            EXT_SUBMISSION_BASIS.to_string(),
-            SUBMISSION_OPT_IN.to_string(),
-        );
-    }
-    let mint = MintOptions {
-        tags: split_tags(tags),
-        featured,
-        class: next_class(None, class, now)?,
-        ext,
-    };
     let index = require_index(cli, dir).await?;
     let existing = find_room(
         &index,
@@ -533,16 +571,25 @@ pub async fn room_add(
         },
     );
     refuse_new_entry_flags_on_existing(existing.as_ref(), tags, featured, class)?;
+    let (submitted, promote_opt_in) =
+        prepare_room_add_policy(require_listed, existing.as_ref(), &mut ext)?;
+    let mint = MintOptions {
+        tags: split_tags(tags),
+        featured,
+        class: next_class(None, class, now)?,
+        ext,
+    };
     let room = match state_file {
         Some(p) => Some(read_state_file(p)?),
         None => RoomReader::connect(cli, dir).await?.read(&owner).await?,
     };
-    let (records, notes, read) = sync_one_with_submission(
+    let (records, notes, read) = sync_one_with_policy(
         dir,
         &index,
         &owner,
         room,
-        !require_listed,
+        submitted,
+        promote_opt_in,
         ch.as_ref(),
         &mint,
         now,
@@ -1419,6 +1466,383 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state.live_entries().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_add_policy_guards_existing_curator_rooms_and_rename_clears_opt_in_rating() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        #[derive(serde::Serialize)]
+        struct Policy {
+            listed: bool,
+        }
+        #[derive(serde::Serialize)]
+        struct PubVal {
+            #[serde(rename = "Public")]
+            pub_val: Val,
+        }
+        #[derive(serde::Serialize)]
+        struct Val {
+            value: Vec<u8>,
+        }
+        #[derive(serde::Serialize)]
+        struct Disp {
+            name: PubVal,
+        }
+        #[derive(serde::Serialize)]
+        struct ListedCfg {
+            owner_member_id: u64,
+            configuration_version: u32,
+            privacy_mode: &'static str,
+            display: Disp,
+            public_admission: Option<Policy>,
+        }
+        #[derive(serde::Serialize)]
+        struct ListedAuth {
+            configuration: ListedCfg,
+            signature: ed25519_dalek::Signature,
+        }
+        #[derive(serde::Serialize)]
+        struct ListedSt {
+            configuration: ListedAuth,
+        }
+
+        let make_listed = |sk: &SigningKey, cv: u32, name: &[u8], listed: Option<bool>| {
+            let c = ListedCfg {
+                owner_member_id: 1,
+                configuration_version: cv,
+                privacy_mode: "Public",
+                display: Disp {
+                    name: PubVal {
+                        pub_val: Val {
+                            value: name.to_vec(),
+                        },
+                    },
+                },
+                public_admission: listed.map(|l| Policy { listed: l }),
+            };
+            let mut signed = Vec::new();
+            ciborium::ser::into_writer(&c, &mut signed).unwrap();
+            let st = ListedSt {
+                configuration: ListedAuth {
+                    configuration: c,
+                    signature: sk.sign(&signed),
+                },
+            };
+            let mut out = Vec::new();
+            ciborium::ser::into_writer(&st, &mut out).unwrap();
+            out
+        };
+
+        let dir = tmpdir("policy-and-rename");
+        let (mut state, params) = index_with_keys(&dir);
+        let sk = SigningKey::from_bytes(&[23u8; 32]);
+        let vk = sk.verifying_key();
+
+        // 1. Empty index defaults to curator-submitted (`!saw_room`).
+        assert!(entry_is_curator_submitted(&state, &vk));
+
+        // 2. Curator adds a pre-policy room (`listed == None`, e.g. River Lobby) with `general` class.
+        let general_class = atlas_common::Classification {
+            landing: atlas_common::Audience::new(atlas_common::Audience::GENERAL),
+            has_adult_sections: false,
+            volatility: atlas_common::Volatility::new(atlas_common::Volatility::FEED),
+            classifier: 0,
+            classified_at: 100,
+        };
+        let mut curator_ext = None;
+        let (sub_flag, prom_flag) = prepare_room_add_policy(false, None, &mut curator_ext).unwrap();
+        assert_eq!((sub_flag, prom_flag), (true, true));
+        assert!(curator_ext.is_none());
+
+        let curator_mint = MintOptions {
+            class: Some(general_class.clone()),
+            ext: curator_ext,
+            ..Default::default()
+        };
+        let (recs, _, _) = sync_one_with_policy(
+            &dir,
+            &state,
+            &vk,
+            Some(room_state(&sk, 1, "Public", "Curator Lobby")),
+            sub_flag,
+            prom_flag,
+            None,
+            &curator_mint,
+            100,
+        )
+        .unwrap();
+        assert_eq!(recs.len(), 1);
+        state
+            .apply_delta(
+                &atlas_common::IndexDelta {
+                    key_auth: None,
+                    records: recs,
+                    apps: None,
+                },
+                &params,
+            )
+            .unwrap();
+
+        // Curator room has `entry_is_curator_submitted == true`, does NOT delist on refresh with `listed == None`,
+        // and keeps its `general` class across an owner rename.
+        assert!(entry_is_curator_submitted(&state, &vk));
+        let (refresh_recs, _, _) = sync_one_with_submission(
+            &dir,
+            &state,
+            &vk,
+            Some(room_state(&sk, 1, "Public", "Curator Lobby")),
+            entry_is_curator_submitted(&state, &vk),
+            None,
+            &MintOptions::default(),
+            110,
+        )
+        .unwrap();
+        assert!(
+            refresh_recs.is_empty(),
+            "curator room with listed=None must not delist on refresh"
+        );
+        let (rename_recs, _, _) = sync_one_with_submission(
+            &dir,
+            &state,
+            &vk,
+            Some(room_state(&sk, 2, "Public", "Curator Lobby v2")),
+            entry_is_curator_submitted(&state, &vk),
+            None,
+            &MintOptions::default(),
+            120,
+        )
+        .unwrap();
+        assert_eq!(rename_recs.len(), 1);
+        state
+            .apply_delta(
+                &atlas_common::IndexDelta {
+                    key_auth: None,
+                    records: rename_recs,
+                    apps: None,
+                },
+                &params,
+            )
+            .unwrap();
+        let existing_hit = find_room(&state, &owner_b58(&vk), &RoomFilter::default()).unwrap();
+        assert!(
+            existing_hit.class.is_some(),
+            "renamed curator room must keep its classification"
+        );
+        assert!(
+            search(&state, &RoomFilter::default())
+                .iter()
+                .any(|h| h.owner_key == owner_b58(&vk)),
+            "renamed curator room must remain visible in safe-search room discovery"
+        );
+
+        // 3. `prepare_room_add_policy` refuses `--require-listed` when an entry already exists!
+        let mut ext = None;
+        let err = prepare_room_add_policy(true, Some(&existing_hit), &mut ext)
+            .expect_err("--require-listed on an existing room must be refused");
+        assert!(err.to_string().contains("already indexed"), "{err}");
+
+        // 4. Opt-in crawler-added room (`--require-listed`):
+        //    - Non-renaming config bump keeps `class: Some(general)`.
+        //    - Owner rename clears `class` to `None` (hidden under safe search!).
+        //    - Explicit curator `room-add` (`promote_opt_in = true`) promotes it to curator-submitted.
+        let sk2 = SigningKey::from_bytes(&[24u8; 32]);
+        let vk2 = sk2.verifying_key();
+        let mut opt_ext = None;
+        let (opt_sub, opt_prom) = prepare_room_add_policy(true, None, &mut opt_ext).unwrap();
+        assert_eq!((opt_sub, opt_prom), (false, false));
+        let opt_mint = MintOptions {
+            class: Some(general_class),
+            ext: opt_ext,
+            ..Default::default()
+        };
+        let (recs, _, _) = sync_one_with_policy(
+            &dir,
+            &state,
+            &vk2,
+            Some(make_listed(&sk2, 1, b"Safe Name", Some(true))),
+            opt_sub,
+            opt_prom,
+            None,
+            &opt_mint,
+            200,
+        )
+        .unwrap();
+        assert_eq!(recs.len(), 1);
+        state
+            .apply_delta(
+                &atlas_common::IndexDelta {
+                    key_auth: None,
+                    records: recs,
+                    apps: None,
+                },
+                &params,
+            )
+            .unwrap();
+        assert!(
+            search(&state, &RoomFilter::default())
+                .iter()
+                .any(|h| h.owner_key == owner_b58(&vk2)),
+            "rated opt-in room must appear in safe-search discovery"
+        );
+
+        // Non-renaming cv bump (1 -> 2, same title "Safe Name") keeps `class` and safe-search visibility.
+        let (recs, _, _) = sync_one_with_submission(
+            &dir,
+            &state,
+            &vk2,
+            Some(make_listed(&sk2, 2, b"Safe Name", Some(true))),
+            entry_is_curator_submitted(&state, &vk2),
+            None,
+            &MintOptions::default(),
+            210,
+        )
+        .unwrap();
+        assert_eq!(recs.len(), 1);
+        state
+            .apply_delta(
+                &atlas_common::IndexDelta {
+                    key_auth: None,
+                    records: recs,
+                    apps: None,
+                },
+                &params,
+            )
+            .unwrap();
+        assert!(
+            search(&state, &RoomFilter::default())
+                .iter()
+                .any(|h| h.owner_key == owner_b58(&vk2)),
+            "non-renaming refresh must keep opt-in room visible in safe-search discovery"
+        );
+
+        // Owner rename ("Safe Name" -> "Unrated New Name") clears `class` to `None`, hiding it under safe search!
+        let (recs, _, _) = sync_one_with_submission(
+            &dir,
+            &state,
+            &vk2,
+            Some(make_listed(&sk2, 3, b"Unrated New Name", Some(true))),
+            entry_is_curator_submitted(&state, &vk2),
+            None,
+            &MintOptions::default(),
+            220,
+        )
+        .unwrap();
+        assert_eq!(recs.len(), 1);
+        state
+            .apply_delta(
+                &atlas_common::IndexDelta {
+                    key_auth: None,
+                    records: recs,
+                    apps: None,
+                },
+                &params,
+            )
+            .unwrap();
+        let renamed_hit = find_room(&state, &owner_b58(&vk2), &RoomFilter::default()).unwrap();
+        assert!(
+            renamed_hit.class.is_none(),
+            "renaming an opt-in room must clear its one-time classification"
+        );
+        assert!(
+            !search(&state, &RoomFilter::default())
+                .iter()
+                .any(|h| h.owner_key == owner_b58(&vk2)),
+            "renaming an opt-in room must hide it under safe-search discovery"
+        );
+
+        // Curator explicitly runs `room-add` (`!require_listed`) -> promotes room out of `sb=o`!
+        let hit2 = find_room(
+            &state,
+            &owner_b58(&vk2),
+            &RoomFilter {
+                safe_search: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut p_ext = None;
+        let (p_sub, p_prom) = prepare_room_add_policy(false, Some(&hit2), &mut p_ext).unwrap();
+        assert_eq!((p_sub, p_prom), (true, true));
+        let (recs, _, _) = sync_one_with_policy(
+            &dir,
+            &state,
+            &vk2,
+            Some(make_listed(&sk2, 3, b"Unrated New Name", None)),
+            p_sub,
+            p_prom,
+            None,
+            &MintOptions::default(),
+            230,
+        )
+        .unwrap();
+        assert_eq!(recs.len(), 1);
+        state
+            .apply_delta(
+                &atlas_common::IndexDelta {
+                    key_auth: None,
+                    records: recs,
+                    apps: None,
+                },
+                &params,
+            )
+            .unwrap();
+        assert!(
+            entry_is_curator_submitted(&state, &vk2),
+            "curator room-add must promote an opt-in room to curator-submitted"
+        );
+
+        // 5. `inspect_room_state_for_crawler` reports `RoomInspectReport::Collision` when a non-Room
+        //    entry already occupies `app:river/<owner>`.
+        let sk3 = SigningKey::from_bytes(&[25u8; 32]);
+        let vk3 = sk3.verifying_key();
+        let online_bytes: [u8; 32] = std::fs::read(dir.join("online.key"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let online = SigningKey::from_bytes(&online_bytes);
+        let conflict_entry = atlas_common::IndexEntry {
+            subject_id: atlas_common::SubjectId::random(),
+            version: 1,
+            locator: atlas_rooms::eligibility::room_locator(&vk3),
+            kind: atlas_common::Kind::new("Site"),
+            title: "Conflicting Site".into(),
+            snippet: "Not a room.".into(),
+            tags: vec![],
+            featured: false,
+            added_at: 300,
+            class: None,
+            verified: None,
+            ext: None,
+        };
+        let conflict_body = atlas_common::RecordBody::Live(conflict_entry);
+        let conflict_rec = SignedRecord {
+            sig: atlas_common::sign(&conflict_body, &online),
+            by: online.verifying_key(),
+            body: conflict_body,
+        };
+        state
+            .apply_delta(
+                &atlas_common::IndexDelta {
+                    key_auth: None,
+                    records: vec![conflict_rec],
+                    apps: None,
+                },
+                &params,
+            )
+            .unwrap();
+        let report = inspect_room_state_for_crawler(
+            &state,
+            &owner_b58(&vk3),
+            &make_listed(&sk3, 1, b"Valid Listed Room", Some(true)),
+        )
+        .unwrap();
+        assert!(
+            matches!(report, RoomInspectReport::Collision { .. }),
+            "expected Collision, got {report:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

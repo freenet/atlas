@@ -57,23 +57,31 @@ words cannot outlive an edit.
 (`verify_strict`) against the owner key in the locator, is `PrivacyMode::Public`
 with a plaintext name, and that either a curator has submitted
 (`atlasctl room-add`) or the owner has opted into discovery via
-`Configuration.public_admission.listed == true` (river#974). When `atlas-crawler`
-discovers a room link (`?room=<owner-key>` or `app:river/<owner-key>`), it checks
-the room with `atlasctl room-inspect`, safety-rates the room's public name,
-description, and up to 40 recent public messages (`invitation=` secrets
-redacted) with the LLM before adding, and publishes eligible general-audience
-rooms via `atlasctl room-add --require-listed --landing general` with an empty
-`snippet` (leaving the owner's description in room state and longitudinal
-summaries to [#84](https://github.com/freenet/atlas/issues/84)). Rooms added via
-`--require-listed` record `ext.sb = "o"`, so `room-refresh` delists them if
+`Configuration.public_admission.listed == true` (river#974; UI toggle gated behind
+a launch flag in river#1131, so rooms that have not published that field yet
+remain unlisted unless curator-submitted). When `atlas-crawler` discovers a room
+link (`?room=<owner-key>` or `app:river/<owner-key>`), it checks the room with
+`atlasctl room-inspect`, safety-rates the room's public name, description, and up
+to 40 recent public messages (`invitation=` secrets redacted) once at add time
+with the LLM, and publishes eligible general-audience rooms via
+`atlasctl room-add --require-listed --landing general` with an empty `snippet`
+(leaving the owner's description in room state and longitudinal summaries to
+[#84](https://github.com/freenet/atlas/issues/84)). `--require-listed` refuses
+already-indexed rooms (so it cannot overwrite or delist a curator entry) and
+records `ext.sb = "o"`, so `room-refresh` delists opt-in rooms if
 `public_admission` is later cleared (`listed == None`) as well as when
-`listed == false` or the room goes private. Rooms that are not yet `listed == true`
-stay out of `crawler-seen.txt` and are re-checked on quarantine backoff so a
-later opt-in is picked up. A refresh also delists any room whose owner-signed
-configuration this reader cannot parse (fail closed), ignores a read older than
-any listing for that owner (equal is not stale), and on an unreadable room only
-marks the entry `unreachable`, and only once it has gone 24 hours without a good
-read.
+`listed == false` or the room goes private, and clears their one-time safety
+classification if the owner renames the room (hiding it under safe search until
+re-classified). A curator running `atlasctl room-add <owner-key>` without
+`--require-listed` promotes an opt-in room to curator-submitted. Rooms that are
+not yet `listed == true` stay out of `crawler-seen.txt` initially and retry
+across up to 12 quarantine backoff cycles (about 170 days) before retiring to
+`crawler-seen.txt`; once indexed or retired, a later delist-and-relist requires
+`atlas-crawler --forget` or `atlasctl room-add`. A refresh also delists any room
+whose owner-signed configuration this reader cannot parse (fail closed), ignores
+a read older than any listing for that owner (equal is not stale), and on an
+unreadable room only marks the entry `unreachable`, and only once it has gone
+24 hours without a good read.
 
 **Limits of the privacy gate, stated plainly.**
 - **Freshness.** The gate proves the configuration was signed by the owner, not
@@ -112,8 +120,12 @@ atlasctl rooms [query] [--tag t] [--json] [--only-live] [--all]
 For room links to map and resolve in the UI, the `river` app must be registered
 with link template `/?room={resource}{path}` (`atlasctl app-set --app river ...`;
 tracked in [#86](https://github.com/freenet/atlas/issues/86)). Crawler-added
-rooms are safety-rated before publishing; manual `room-add` entries stay hidden
-by safe search until classified ([#87](https://github.com/freenet/atlas/issues/87)).
+rooms receive a one-time safety rating at add time (periodic content re-rating
+and scheduled `room-refresh` remain tracked under
+[#84](https://github.com/freenet/atlas/issues/84) and
+[#88](https://github.com/freenet/atlas/issues/88)); manual `room-add` entries
+stay hidden by safe search until classified
+([#87](https://github.com/freenet/atlas/issues/87)).
 
 ## Notes for integrators
 

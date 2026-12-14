@@ -67,57 +67,79 @@ pub fn sanitize_line(s: &str, max_bytes: usize) -> Option<String> {
     }
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     }
 }
 
-fn percent_decode_fully(input: &[u8]) -> Vec<u8> {
-    let once = |b: &[u8]| -> Vec<u8> {
-        let mut out = Vec::with_capacity(b.len());
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == b'%' && i + 2 < b.len() {
-                if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
-                    out.push(hi * 16 + lo);
-                    i += 3;
-                    continue;
-                }
+const MAX_DECODE_PASSES: usize = 8;
+
+fn percent_decode_once(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
             }
-            out.push(b[i]);
-            i += 1;
         }
-        out
-    };
-    let mut cur = once(input);
-    for _ in 0..8 {
-        let next = once(&cur);
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Decode up to `MAX_DECODE_PASSES` layers of percent-encoding, returning `None`
+/// if another pass would still change the bytes (linear `O(N)` worst-case time,
+/// failing closed on deeply nested `%2525...` payloads).
+fn percent_decode_bounded(input: &[u8]) -> Option<Vec<u8>> {
+    let mut cur = input.to_vec();
+    for _ in 0..MAX_DECODE_PASSES {
+        let next = percent_decode_once(&cur);
         if next == cur {
-            break;
+            return Some(cur);
         }
         cur = next;
     }
-    cur
+    (percent_decode_once(&cur) == cur).then_some(cur)
+}
+
+fn is_redaction_terminator(b: Option<u8>) -> bool {
+    match b {
+        None => true,
+        Some(c) => {
+            c.is_ascii_whitespace()
+                || matches!(c, b'&' | b'#' | b'"' | b'\'' | b')' | b']' | b'>' | b'`')
+        }
+    }
 }
 
 fn decoded_has_unredacted_invitation(s: &str) -> bool {
-    let mut dec = percent_decode_fully(s.as_bytes());
+    let Some(mut dec) = percent_decode_bounded(s.as_bytes()) else {
+        return true;
+    };
     dec.make_ascii_lowercase();
+    let has_literal_marker = s.to_ascii_lowercase().contains("[redacted]");
     let needle = b"invitation=";
     let redacted = b"[redacted]";
     for (i, w) in dec.windows(needle.len()).enumerate() {
         if w != needle {
             continue;
         }
-        if i > 0 && !matches!(dec[i - 1], b'?' | b'&' | b'#' | b';' | b'/') {
+        if i > 0 && !matches!(dec[i - 1], b'?' | b'&' | b'#' | b';' | b'/' | b'%') {
             continue;
         }
         let val = &dec[i + needle.len()..];
-        if val.starts_with(redacted) {
+        if has_literal_marker
+            && val.starts_with(redacted)
+            && is_redaction_terminator(val.get(redacted.len()).copied())
+        {
             continue;
         }
         return true;
@@ -125,8 +147,10 @@ fn decoded_has_unredacted_invitation(s: &str) -> bool {
     false
 }
 
-/// Redact any `invitation=` secret values in `s` (raw, mixed-case, or percent-encoded)
-/// without truncating surrounding prose.
+/// Redact any `invitation=` URL parameter secret values in `s` (raw, mixed-case,
+/// or percent-encoded) without truncating surrounding prose.
+///
+/// Kept in sync with `redact_secrets` in `crawler/src/main.rs`.
 pub fn redact_invitation_secrets(s: &str) -> String {
     let lower = s.to_ascii_lowercase();
     let mut out = String::with_capacity(s.len());
@@ -152,12 +176,17 @@ pub fn redact_invitation_secrets(s: &str) -> String {
             let val_start = after_key + eq_n;
             out.push_str(&s[cursor..val_start]);
             out.push_str("[REDACTED]");
-            let end_rel = s[val_start..]
+            let scan_from = if lower[val_start..].starts_with("[redacted]") {
+                val_start + "[redacted]".len()
+            } else {
+                val_start
+            };
+            let end_rel = s[scan_from..]
                 .find(|c: char| {
                     c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ')' | ']' | '>' | '`')
                 })
-                .unwrap_or(s.len() - val_start);
-            cursor = val_start + end_rel;
+                .unwrap_or(s.len() - scan_from);
+            cursor = scan_from + end_rel;
         } else {
             out.push_str(&s[cursor..after_key]);
             cursor = after_key;
@@ -167,8 +196,9 @@ pub fn redact_invitation_secrets(s: &str) -> String {
     if !decoded_has_unredacted_invitation(&out) {
         return out;
     }
-    // Obfuscated key spelling (such as `%69nvitation%3dSECRET`): redact only
-    // the whitespace-free token that carries it so surrounding prose survives.
+    // Obfuscated key spelling (such as `%69nvitation%3dSECRET`) or non-converging
+    // nested `%2525...` escapes: redact only the whitespace-free token that
+    // carries it so surrounding prose survives.
     let mut rebuilt = String::with_capacity(out.len());
     let mut idx = 0;
     while idx < out.len() {
@@ -291,6 +321,42 @@ mod tests {
                 "Anyone here? join https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?%69nvitation%3dSECRET99 and chat"
             ),
             "Anyone here? join https://freenet.org/open#[REDACTED] and chat"
+        );
+    }
+
+    #[test]
+    fn redaction_bounds_nested_percent_encoding_and_rejects_redacted_prefix_spoofing() {
+        let hostile = format!("%2{}", "52".repeat(200_000));
+        let start = std::time::Instant::now();
+        assert_eq!(redact_invitation_secrets(&hostile), "[REDACTED]");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "redact_invitation_secrets took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            redact_invitation_secrets("x?invitation=[REDACTED]SECRET99&y=1"),
+            "x?invitation=[REDACTED]&y=1"
+        );
+        assert_eq!(
+            redact_invitation_secrets("x?%69nvitation=%5BREDACTED%5DSECRET99"),
+            "x?[REDACTED]"
+        );
+        let nested = format!(
+            "ok https://freenet.org/open#%2{}569nvitation=SECRET99 end",
+            "52".repeat(20)
+        );
+        assert_eq!(
+            redact_invitation_secrets(&nested),
+            "ok https://freenet.org/open#[REDACTED] end"
+        );
+        let deep = format!(
+            "ok https://freenet.org/open#{}69nvitation=SECRET99 end",
+            "%25".repeat(20)
+        );
+        assert_eq!(
+            redact_invitation_secrets(&deep),
+            "ok https://freenet.org/open#[REDACTED] end"
         );
     }
 }
