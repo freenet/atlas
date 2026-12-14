@@ -88,8 +88,12 @@ impl Sealed {
 #[derive(Deserialize, Clone, PartialEq, Debug)]
 pub struct Display {
     pub name: Sealed,
-    // The owner's description is deliberately not read: it is not indexed, and a
-    // client reads it live from the room.
+    /// Optional public description. Never copied into `IndexEntry::snippet`
+    /// (clients read it live from the room); read only by `inspect_for_crawler`
+    /// on an already-eligible public room so the crawler's safety classifier
+    /// and LLM characterizer see what the room is about.
+    #[serde(default)]
+    pub description: Option<Sealed>,
 }
 
 /// PENDING river#974 (branch `feat/public-admission`, not yet merged):
@@ -157,4 +161,96 @@ impl RoomConfig {
             listed: cfg.public_admission.map(|p| p.listed),
         })
     }
+}
+
+fn cbor_map_get<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    let Value::Map(entries) = v else { return None };
+    entries.iter().find_map(|(k, val)| match k {
+        Value::Text(s) if s == key => Some(val),
+        _ => None,
+    })
+}
+
+fn cbor_bytes(v: &Value) -> Option<Vec<u8>> {
+    match v {
+        Value::Bytes(b) => Some(b.clone()),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len().min(4096));
+            for item in items {
+                let Value::Integer(n) = item else { return None };
+                let byte = u8::try_from(*n).ok()?;
+                out.push(byte);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn cbor_u32(v: &Value) -> Option<u32> {
+    let Value::Integer(n) = v else { return None };
+    u32::try_from(*n).ok()
+}
+
+/// Extract recent plaintext message bodies from an already-verified public room
+/// state, best-effort. Private messages and unvalidated reply quote fields
+/// (`target_author_name`, `target_content_preview`, river#482) are never read.
+pub(crate) fn public_messages_from_state(state: &[u8]) -> Vec<String> {
+    const MAX_MESSAGES_READ: usize = 40;
+    #[derive(Deserialize)]
+    struct RecentMessagesOnly {
+        #[serde(default)]
+        recent_messages: Option<Value>,
+    }
+    let Ok(root) = ciborium::de::from_reader::<RecentMessagesOnly, _>(state) else {
+        return Vec::new();
+    };
+    let Some(Value::Array(msgs)) = root
+        .recent_messages
+        .as_ref()
+        .and_then(|rm| cbor_map_get(rm, "messages"))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in msgs {
+        let Some(pub_body) = cbor_map_get(entry, "message")
+            .and_then(|m| cbor_map_get(m, "content"))
+            .and_then(|c| cbor_map_get(c, "Public"))
+        else {
+            continue;
+        };
+        let Some(ct) = cbor_map_get(pub_body, "content_type").and_then(cbor_u32) else {
+            continue;
+        };
+        let Some(data) = cbor_map_get(pub_body, "data").and_then(cbor_bytes) else {
+            continue;
+        };
+        let Ok(inner) = ciborium::de::from_reader::<Value, _>(data.as_slice()) else {
+            continue;
+        };
+        match ct {
+            // CONTENT_TYPE_TEXT (1) and CONTENT_TYPE_REPLY (3): read only `text`.
+            1 | 3 => {
+                if let Some(Value::Text(t)) = cbor_map_get(&inner, "text") {
+                    out.push(t.clone());
+                }
+            }
+            // CONTENT_TYPE_ACTION (2): read `new_text` for ACTION_TYPE_EDIT (1).
+            2 if cbor_map_get(&inner, "action_type").and_then(cbor_u32) == Some(1) => {
+                if let Some(payload) = cbor_map_get(&inner, "payload").and_then(cbor_bytes) {
+                    if let Ok(edit) = ciborium::de::from_reader::<Value, _>(payload.as_slice()) {
+                        if let Some(Value::Text(t)) = cbor_map_get(&edit, "new_text") {
+                            out.push(t.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.len() > MAX_MESSAGES_READ {
+        out.drain(..out.len() - MAX_MESSAGES_READ);
+    }
+    out
 }

@@ -4,7 +4,8 @@
 use atlas_common::{Locator, MAX_TITLE};
 use ed25519_dalek::VerifyingKey;
 
-use crate::text::sanitize_line;
+use crate::text::{redact_invitation_secrets, sanitize_line};
+use crate::view::public_messages_from_state;
 use crate::view::{Privacy, RoomConfig, ViewError};
 
 /// App slug under which River rooms are indexed (`Locator::AppResource::app`).
@@ -175,4 +176,61 @@ pub(crate) fn decide(owner: &VerifyingKey, cfg: &RoomConfig, submitted: bool) ->
         configuration_version: cfg.configuration_version,
         name,
     })
+}
+
+/// Evaluate a room for automatic crawler discovery (`listed == true` required)
+/// and, when eligible, extract sanitized public text for content-safety rating.
+///
+/// Private and unlisted rooms are rejected by [`decide`] with `submitted = false`
+/// BEFORE any description or message text is inspected.
+pub fn inspect_for_crawler(owner: &VerifyingKey, state: &[u8]) -> (Decision, Option<String>) {
+    let cfg = match RoomConfig::from_state(state, owner) {
+        Ok(c) => c,
+        Err(ViewError::SignedButUnreadable(e)) => {
+            return (
+                Decision::Excluded(Exclusion::UnsupportedConfig(e), None),
+                None,
+            )
+        }
+        Err(e @ (ViewError::Undecodable(_) | ViewError::BadSignature)) => {
+            return (
+                Decision::Excluded(Exclusion::Unverifiable(e.to_string()), None),
+                None,
+            )
+        }
+    };
+    let decision = decide(owner, &cfg, false);
+    let Decision::Eligible(ref desc) = decision else {
+        return (decision, None);
+    };
+
+    let mut lines = Vec::new();
+    lines.push("River public chat room".to_string());
+    lines.push(format!(
+        "Room name: {}",
+        redact_invitation_secrets(&desc.name)
+    ));
+    if let Some(desc_bytes) = cfg
+        .display
+        .description
+        .as_ref()
+        .and_then(|d| d.public_bytes())
+    {
+        if let Ok(raw_desc) = std::str::from_utf8(desc_bytes) {
+            if let Some(clean_desc) = sanitize_line(&redact_invitation_secrets(raw_desc), 1_000) {
+                lines.push(format!("Owner description: {clean_desc}"));
+            }
+        }
+    }
+    let msgs: Vec<String> = public_messages_from_state(state)
+        .into_iter()
+        .filter_map(|m| sanitize_line(&redact_invitation_secrets(&m), 500))
+        .collect();
+    if !msgs.is_empty() {
+        lines.push("Recent messages:".to_string());
+        for m in msgs {
+            lines.push(format!("- {m}"));
+        }
+    }
+    (decision, Some(lines.join("\n")))
 }

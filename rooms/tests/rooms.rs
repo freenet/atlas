@@ -1419,3 +1419,191 @@ mod golden {
         assert_eq!(hex, ROOM_ID_CODE5);
     }
 }
+
+#[test]
+fn inspect_for_crawler_requires_listed_true_and_extracts_sanitized_public_text() {
+    use atlas_rooms::eligibility::inspect_for_crawler;
+
+    #[derive(Serialize)]
+    struct TextMsg<'a> {
+        text: &'a str,
+    }
+    #[derive(Serialize)]
+    struct ReplyMsg<'a> {
+        text: &'a str,
+        target_message_id: u64,
+        target_author_name: &'a str,
+        target_content_preview: &'a str,
+    }
+    #[derive(Serialize)]
+    struct ActionMsg {
+        action_type: u32,
+        target: u64,
+        payload: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    struct EditBody<'a> {
+        new_text: &'a str,
+    }
+    #[derive(Serialize)]
+    enum Body {
+        Public {
+            content_type: u32,
+            content_version: u32,
+            data: Vec<u8>,
+        },
+    }
+    #[derive(Serialize)]
+    struct MsgInner {
+        room_owner: u64,
+        author: u64,
+        time: i64,
+        content: Body,
+    }
+    #[derive(Serialize)]
+    struct AuthMsg {
+        message: MsgInner,
+        signature: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    struct MsgsWrap {
+        messages: Vec<AuthMsg>,
+    }
+    #[derive(Serialize)]
+    struct RichState {
+        configuration: Auth,
+        recent_messages: MsgsWrap,
+    }
+
+    fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
+        let mut b = Vec::new();
+        ciborium::ser::into_writer(v, &mut b).unwrap();
+        b
+    }
+    let wrap_msg = |t: i64, ct: u32, data: Vec<u8>| AuthMsg {
+        message: MsgInner {
+            room_owner: 42,
+            author: 7,
+            time: t,
+            content: Body::Public {
+                content_type: ct,
+                content_version: 1,
+                data,
+            },
+        },
+        signature: vec![0u8; 64],
+    };
+
+    let sk = key();
+    let vk = sk.verifying_key();
+
+    // 1. Public room without public_admission policy (listed == None) must be excluded.
+    let unlisted = public_room(&sk, 1, "Unlisted Room", Some("Open desc"));
+    assert_eq!(
+        inspect_for_crawler(&vk, &unlisted),
+        (Decision::Excluded(Exclusion::NotListed, Some(1)), None)
+    );
+
+    // 2. Public room with listed == false must be excluded with no text read.
+    let mut c_false = cfg(
+        2,
+        Pm::Public,
+        public_text("OptOut"),
+        Some(public_text("Hidden desc")),
+    );
+    c_false.public_admission = Some(Policy { listed: false });
+    assert_eq!(
+        inspect_for_crawler(&vk, &signed_state(&sk, c_false)),
+        (Decision::Excluded(Exclusion::NotListed, Some(2)), None)
+    );
+
+    // 3. Private room with listed == true must be excluded as Private with no text read.
+    let mut c_priv = cfg(
+        3,
+        Pm::Private,
+        public_text("Secret"),
+        Some(public_text("Secret desc")),
+    );
+    c_priv.public_admission = Some(Policy { listed: true });
+    assert_eq!(
+        inspect_for_crawler(&vk, &signed_state(&sk, c_priv)),
+        (Decision::Excluded(Exclusion::Private, Some(3)), None)
+    );
+
+    // 4. Public room with listed == true extracts name, public description, and
+    // recent public messages while ignoring unvalidated reply quotes and redacting
+    // any pasted invitation= secret.
+    let mut c_ok = cfg(
+        4,
+        Pm::Public,
+        public_text("Freenet Builders"),
+        Some(public_text("Building decentralized apps on Freenet.")),
+    );
+    c_ok.public_admission = Some(Policy { listed: true });
+    let mut signed = Vec::new();
+    ciborium::ser::into_writer(&c_ok, &mut signed).unwrap();
+    let signature = sk.sign(&signed);
+    let rich = RichState {
+        configuration: Auth {
+            configuration: c_ok,
+            signature,
+        },
+        recent_messages: MsgsWrap {
+            messages: vec![
+                wrap_msg(1, 1, cbor(&TextMsg { text: "Welcome to Freenet Builders!" })),
+                wrap_msg(
+                    2,
+                    3,
+                    cbor(&ReplyMsg {
+                        text: "Glad to be here",
+                        target_message_id: 111,
+                        target_author_name: "FORGED_QUOTE_AUTHOR",
+                        target_content_preview: "FORGED_QUOTE_PREVIEW",
+                    }),
+                ),
+                wrap_msg(
+                    3,
+                    2,
+                    cbor(&ActionMsg {
+                        action_type: 1,
+                        target: 222,
+                        payload: cbor(&EditBody {
+                            new_text: "Edited announcement with details",
+                        }),
+                    }),
+                ),
+                wrap_msg(
+                    4,
+                    1,
+                    cbor(&TextMsg {
+                        text: "Join private test https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?invitation=SUPER_SECRET_INVITE_999",
+                    }),
+                ),
+            ],
+        },
+    };
+    let (dec, text) = inspect_for_crawler(&vk, &cbor(&rich));
+    let d = eligible(dec);
+    assert_eq!(d.name, "Freenet Builders");
+    let text = text.expect("eligible room yields classifiable text");
+    assert!(text.contains("Freenet Builders"), "{text}");
+    assert!(
+        text.contains("Building decentralized apps on Freenet."),
+        "{text}"
+    );
+    assert!(text.contains("Welcome to Freenet Builders!"), "{text}");
+    assert!(text.contains("Glad to be here"), "{text}");
+    assert!(text.contains("Edited announcement with details"), "{text}");
+    assert!(
+        !text.contains("FORGED_QUOTE_AUTHOR"),
+        "unvalidated reply quote leaked: {text}"
+    );
+    assert!(
+        !text.contains("FORGED_QUOTE_PREVIEW"),
+        "unvalidated reply quote leaked: {text}"
+    );
+    assert!(
+        !text.contains("SUPER_SECRET_INVITE_999"),
+        "invitation secret leaked: {text}"
+    );
+}

@@ -67,6 +67,101 @@ pub fn sanitize_line(s: &str, max_bytes: usize) -> Option<String> {
     }
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_fully(input: &[u8]) -> Vec<u8> {
+    let once = |b: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                    out.push(hi * 16 + lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        out
+    };
+    let mut cur = once(input);
+    for _ in 0..8 {
+        let next = once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn decoded_has_invitation(s: &str) -> bool {
+    let mut dec = percent_decode_fully(s.as_bytes());
+    dec.make_ascii_lowercase();
+    let needle = b"invitation=";
+    dec.windows(needle.len()).enumerate().any(|(i, w)| {
+        w == needle && (i == 0 || matches!(dec[i - 1], b'?' | b'&' | b'#' | b';' | b'/'))
+    })
+}
+
+/// Redact any `invitation=` secret values in `s` (raw, mixed-case, or percent-encoded).
+pub fn redact_invitation_secrets(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("invitation") {
+        let pos = cursor + rel;
+        let after_key = pos + "invitation".len();
+        let boundary_ok = pos == 0
+            || matches!(s.as_bytes()[pos - 1], b'?' | b'&' | b'#' | b';' | b'/')
+            || (pos >= 3
+                && matches!(
+                    &lower.as_bytes()[pos - 3..pos],
+                    b"%3f" | b"%26" | b"%23" | b"%3b"
+                ));
+        let eq_len = if lower[after_key..].starts_with('=') {
+            Some(1)
+        } else if lower[after_key..].starts_with("%3d") {
+            Some(3)
+        } else {
+            None
+        };
+        if let (true, Some(eq_n)) = (boundary_ok, eq_len) {
+            let val_start = after_key + eq_n;
+            out.push_str(&s[cursor..val_start]);
+            out.push_str("[REDACTED]");
+            let end_rel = s[val_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ')' | ']' | '>' | '`')
+                })
+                .unwrap_or(s.len() - val_start);
+            cursor = val_start + end_rel;
+        } else {
+            out.push_str(&s[cursor..after_key]);
+            cursor = after_key;
+        }
+    }
+    out.push_str(&s[cursor..]);
+    if decoded_has_invitation(&out) {
+        if let Some(q) = out.find(['?', '#', '%']) {
+            out.truncate(q);
+            out.push_str("?[REDACTED]");
+        } else {
+            return "[REDACTED]".to_string();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

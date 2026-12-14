@@ -8,8 +8,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use atlas_common::{IndexState, RecordBody, SignedRecord};
 use atlas_rooms::contract::room_instance_id;
 use atlas_rooms::eligibility::{
-    evaluate, owner_b58, owner_of_locator, parse_owner, Decision, Exclusion,
+    evaluate, inspect_for_crawler, owner_b58, owner_of_locator, parse_owner, room_locator,
+    Decision, Exclusion,
 };
+use atlas_rooms::entry::ROOM_KIND;
 use atlas_rooms::entry::{Characterization, TextSource};
 use atlas_rooms::reconcile::{plan, Action, MintOptions};
 use atlas_rooms::search::{find_room, search, RoomFilter, RoomHit};
@@ -163,6 +165,92 @@ fn save_floor(dir: &Path, floor: &PointerFloor) -> Result<()> {
     r
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RoomInspectReport {
+    InvalidOwner {
+        reason: String,
+    },
+    AlreadyIndexed {
+        owner: String,
+        subject_id: String,
+    },
+    Excluded {
+        owner: String,
+        reason: String,
+        configuration_version: Option<u32>,
+    },
+    Eligible {
+        owner: String,
+        name: String,
+        configuration_version: u32,
+        text: String,
+    },
+}
+
+pub fn inspect_room_state_for_crawler(
+    index: &IndexState,
+    owner_raw: &str,
+    room_state: &[u8],
+) -> Result<RoomInspectReport> {
+    let owner = match parse_owner(owner_raw) {
+        Ok(vk) => vk,
+        Err(reason) => return Ok(RoomInspectReport::InvalidOwner { reason }),
+    };
+    let canonical_owner = owner_b58(&owner);
+    if let Some(hit) = find_room(
+        index,
+        &canonical_owner,
+        &RoomFilter {
+            safe_search: false,
+            ..Default::default()
+        },
+    ) {
+        return Ok(RoomInspectReport::AlreadyIndexed {
+            owner: canonical_owner,
+            subject_id: hit.subject_id,
+        });
+    }
+    let key = room_locator(&owner).dedup_key();
+    if let Some(conflict) = index
+        .live_entries()
+        .find(|e| e.locator.dedup_key() == key && e.kind.as_str() != ROOM_KIND)
+    {
+        return Ok(RoomInspectReport::Excluded {
+            owner: canonical_owner,
+            reason: format!(
+                "locator {} is already used by subject {} of kind {}",
+                conflict.locator.to_uri(),
+                conflict.subject_id.as_str(),
+                conflict.kind.as_str()
+            ),
+            configuration_version: None,
+        });
+    }
+    match inspect_for_crawler(&owner, room_state) {
+        (Decision::Eligible(desc), Some(text)) => Ok(RoomInspectReport::Eligible {
+            owner: canonical_owner,
+            name: desc.name,
+            configuration_version: desc.configuration_version,
+            text,
+        }),
+        (Decision::Eligible(desc), None) => Ok(RoomInspectReport::Eligible {
+            owner: canonical_owner,
+            name: desc.name.clone(),
+            configuration_version: desc.configuration_version,
+            text: format!("River public chat room\nRoom name: {}", desc.name),
+        }),
+        (Decision::Excluded(Exclusion::Unverifiable(why), _), _) => {
+            bail!("could not verify room state: {why}")
+        }
+        (Decision::Excluded(why, cv), _) => Ok(RoomInspectReport::Excluded {
+            owner: canonical_owner,
+            reason: why.to_string(),
+            configuration_version: cv,
+        }),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reading rooms
 // ---------------------------------------------------------------------------
@@ -258,19 +346,23 @@ fn read_state_file(p: &Path) -> Result<Vec<u8>> {
     std::fs::read(p).with_context(|| format!("reading {}", p.display()))
 }
 
-fn decision_for(owner: &VerifyingKey, state: Option<Vec<u8>>) -> Decision {
+fn decision_for_submission(
+    owner: &VerifyingKey,
+    state: Option<Vec<u8>>,
+    submitted: bool,
+) -> Decision {
     match state {
-        // `submitted` is true: `room-add` IS the explicit curator submission,
-        // and a refresh only runs on rooms already accepted into the index.
-        // This means a room with no `public_admission` policy is eligible, so an
-        // owner opt-out is honoured only if this reader understands the field
-        // (see FREENET.md).
-        Some(bytes) => evaluate(owner, &bytes, true),
+        Some(bytes) => evaluate(owner, &bytes, submitted),
         None => Decision::Excluded(
             Exclusion::Unverifiable("the node could not find the room contract".into()),
             None,
         ),
     }
+}
+
+#[cfg(test)]
+fn decision_for(owner: &VerifyingKey, state: Option<Vec<u8>>) -> Decision {
+    decision_for_submission(owner, state, true)
 }
 
 async fn require_index(cli: &Cli, dir: &Path) -> Result<IndexState> {
@@ -307,6 +399,24 @@ fn sign_actions(dir: &Path, p: atlas_rooms::reconcile::Plan) -> Result<Vec<Signe
 }
 
 #[allow(clippy::too_many_arguments)]
+fn sync_one_with_submission(
+    dir: &Path,
+    state: &IndexState,
+    owner: &VerifyingKey,
+    room_state: Option<Vec<u8>>,
+    submitted: bool,
+    ch: Option<&Characterization>,
+    mint: &MintOptions,
+    now: u64,
+) -> Result<(Vec<SignedRecord>, Vec<String>, String)> {
+    let decision = decision_for_submission(owner, room_state, submitted);
+    let read = describe_read(&decision);
+    let p = plan(state, owner, &decision, ch, mint, now).map_err(|e| anyhow!("{e}"))?;
+    let notes = p.notes.clone();
+    Ok((sign_actions(dir, p)?, notes, read))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_one(
     dir: &Path,
     state: &IndexState,
@@ -316,11 +426,7 @@ fn sync_one(
     mint: &MintOptions,
     now: u64,
 ) -> Result<(Vec<SignedRecord>, Vec<String>, String)> {
-    let decision = decision_for(owner, room_state);
-    let read = describe_read(&decision);
-    let p = plan(state, owner, &decision, ch, mint, now).map_err(|e| anyhow!("{e}"))?;
-    let notes = p.notes.clone();
-    Ok((sign_actions(dir, p)?, notes, read))
+    sync_one_with_submission(dir, state, owner, room_state, true, ch, mint, now)
 }
 
 /// What the read established, for the curator to compare against the room.
@@ -388,6 +494,7 @@ pub async fn room_add(
     source: CharSource,
     tags: &str,
     featured: bool,
+    require_listed: bool,
     dry_run: bool,
     class: &ClassArgs,
 ) -> Result<()> {
@@ -418,7 +525,21 @@ pub async fn room_add(
         Some(p) => Some(read_state_file(p)?),
         None => RoomReader::connect(cli, dir).await?.read(&owner).await?,
     };
-    let (records, notes, read) = sync_one(dir, &index, &owner, room, ch.as_ref(), &mint, now)?;
+    let (records, notes, read) = sync_one_with_submission(
+        dir,
+        &index,
+        &owner,
+        room,
+        !require_listed,
+        ch.as_ref(),
+        &mint,
+        now,
+    )?;
+    if existing.is_none() && mint.class.is_none() && !records.is_empty() {
+        eprintln!(
+            "note: no --landing classification given; this room will stay hidden while safe search is on (pass --landing general after reviewing it)"
+        );
+    }
     // Printed so the curator can compare it with the room before it is published;
     // this is the only check a first add gets against a stale read.
     println!("{read}");
@@ -439,6 +560,56 @@ pub async fn room_add(
     send_delta(cli, dir, records).await?;
     println!("published {n} record(s) for room {}", owner_b58(&owner));
     Ok(())
+}
+
+pub async fn room_inspect(
+    cli: &Cli,
+    dir: &Path,
+    owner_raw: &str,
+    state_file: Option<&PathBuf>,
+    json: bool,
+) -> Result<()> {
+    let print_report = |rep: &RoomInspectReport| -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string(rep)?);
+        } else {
+            println!("{rep:?}");
+        }
+        Ok(())
+    };
+    let owner = match parse_owner(owner_raw) {
+        Ok(vk) => vk,
+        Err(reason) => {
+            return print_report(&RoomInspectReport::InvalidOwner { reason });
+        }
+    };
+    let canonical_owner = owner_b58(&owner);
+    let index = require_index(cli, dir).await?;
+    if let Some(hit) = find_room(
+        &index,
+        &canonical_owner,
+        &RoomFilter {
+            safe_search: false,
+            ..Default::default()
+        },
+    ) {
+        return print_report(&RoomInspectReport::AlreadyIndexed {
+            owner: canonical_owner,
+            subject_id: hit.subject_id,
+        });
+    }
+    let room_bytes = match state_file {
+        Some(p) => read_state_file(p)?,
+        None => RoomReader::connect(cli, dir)
+            .await?
+            .read(&owner)
+            .await?
+            .ok_or_else(|| {
+                anyhow!("the node could not find the room contract for {canonical_owner}")
+            })?,
+    };
+    let rep = inspect_room_state_for_crawler(&index, &canonical_owner, &room_bytes)?;
+    print_report(&rep)
 }
 
 pub async fn room_refresh(
@@ -851,5 +1022,148 @@ mod tests {
         assert!(refuse_new_entry_flags_on_existing(Some(&hit), "", false, &ext).is_err());
         // A new room accepts all of them.
         assert!(refuse_new_entry_flags_on_existing(None, "a", true, &ext).is_ok());
+    }
+
+    #[test]
+    fn inspect_room_state_for_crawler_enforces_listed_true_and_dedups_existing() {
+        let dir = tmpdir("inspect-crawler");
+        let (mut state, params) = index_with_keys(&dir);
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let vk = sk.verifying_key();
+        let owner_str = owner_b58(&vk);
+
+        // 1. Short handle (16 bytes) is rejected as InvalidOwner.
+        let short_handle = bs58::encode([3u8; 16]).into_string();
+        let rep = inspect_room_state_for_crawler(&state, &short_handle, &[]).unwrap();
+        assert!(
+            matches!(rep, RoomInspectReport::InvalidOwner { .. }),
+            "{rep:?}"
+        );
+
+        // 2. Unlisted public room (listed == None) is Excluded.
+        let unlisted = room_state(&sk, 1, "Public", "Unlisted Chat");
+        let rep = inspect_room_state_for_crawler(&state, &owner_str, &unlisted).unwrap();
+        assert!(
+            matches!(rep, RoomInspectReport::Excluded { ref reason, .. } if reason.contains("not listed")),
+            "{rep:?}"
+        );
+
+        // 3. Public room with listed == true is Eligible and carries public text.
+        #[derive(Serialize)]
+        struct Policy {
+            listed: bool,
+        }
+        #[derive(Serialize)]
+        struct ListedCfg {
+            configuration_version: u32,
+            privacy_mode: &'static str,
+            display: Disp,
+            public_admission: Policy,
+        }
+        #[derive(Serialize)]
+        struct ListedAuth {
+            configuration: ListedCfg,
+            signature: ed25519_dalek::Signature,
+        }
+        #[derive(Serialize)]
+        struct ListedSt {
+            configuration: ListedAuth,
+        }
+        let make_listed = |listed: bool| -> Vec<u8> {
+            use ed25519_dalek::Signer;
+            let c = ListedCfg {
+                configuration_version: 2,
+                privacy_mode: "Public",
+                display: Disp {
+                    name: Name::Public {
+                        value: b"Listed Rust Room".to_vec(),
+                    },
+                },
+                public_admission: Policy { listed },
+            };
+            let mut signed = Vec::new();
+            ciborium::ser::into_writer(&c, &mut signed).unwrap();
+            let st = ListedSt {
+                configuration: ListedAuth {
+                    configuration: c,
+                    signature: sk.sign(&signed),
+                },
+            };
+            let mut out = Vec::new();
+            ciborium::ser::into_writer(&st, &mut out).unwrap();
+            out
+        };
+
+        let listed_false = make_listed(false);
+        let rep = inspect_room_state_for_crawler(&state, &owner_str, &listed_false).unwrap();
+        assert!(matches!(rep, RoomInspectReport::Excluded { .. }), "{rep:?}");
+
+        let listed_true = make_listed(true);
+        let rep = inspect_room_state_for_crawler(&state, &owner_str, &listed_true).unwrap();
+        match rep {
+            RoomInspectReport::Eligible {
+                ref owner,
+                ref name,
+                configuration_version,
+                ref text,
+            } => {
+                assert_eq!(owner, &owner_str);
+                assert_eq!(name, "Listed Rust Room");
+                assert_eq!(configuration_version, 2);
+                assert!(text.contains("Listed Rust Room"), "{text}");
+            }
+            other => panic!("expected Eligible, got {other:?}"),
+        }
+
+        // 4. Once added with a general safe-search rating, safe search shows it
+        // and subsequent crawler inspection sees AlreadyIndexed.
+        let ch =
+            Characterization::new("Discussion room for Rust developers.", TextSource::Llm).unwrap();
+        let mint = MintOptions {
+            tags: vec!["rust".into()],
+            featured: false,
+            class: Some(atlas_common::Classification {
+                landing: atlas_common::Audience::new(atlas_common::Audience::GENERAL),
+                has_adult_sections: false,
+                volatility: atlas_common::Volatility::new(atlas_common::Volatility::FEED),
+                classifier: 5,
+                classified_at: 500,
+            }),
+            ext: None,
+        };
+        let (recs, _, _) = sync_one(
+            &dir,
+            &state,
+            &vk,
+            Some(listed_true.clone()),
+            Some(&ch),
+            &mint,
+            500,
+        )
+        .unwrap();
+        state
+            .apply_delta(
+                &atlas_common::IndexDelta {
+                    key_auth: None,
+                    records: recs,
+                    apps: None,
+                },
+                &params,
+            )
+            .unwrap();
+        let hits = search(&state, &RoomFilter::default());
+        assert_eq!(
+            hits.len(),
+            1,
+            "classified room must be visible under safe search"
+        );
+        assert_eq!(hits[0].title, "Listed Rust Room");
+
+        let rep = inspect_room_state_for_crawler(&state, &owner_str, &listed_true).unwrap();
+        assert!(
+            matches!(rep, RoomInspectReport::AlreadyIndexed { .. }),
+            "{rep:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
