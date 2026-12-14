@@ -107,7 +107,7 @@ matter.
 
 ## River rooms
 
-`atlasctl room-add`, `room-refresh` and `rooms` index public River rooms. The
+`atlasctl room-add`, `room-inspect`, `room-refresh` and `rooms` index public River rooms (and `atlas-crawler` auto-adds safety-rated rooms whose owner enabled `listed = true`). The
 locator and entry schema, what is and is not stored, and the gate are documented
 in [FREENET.md](FREENET.md#river-rooms-in-the-index). Implementation:
 [`rooms/`](rooms/).

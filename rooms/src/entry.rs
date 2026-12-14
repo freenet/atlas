@@ -44,6 +44,12 @@ pub const EXT_SNIPPET_SRC: &str = "ss";
 pub const EXT_CONFIG_VERSION: &str = "cv";
 pub const EXT_SCHEMA: &str = "rv";
 pub const SCHEMA_VERSION: &str = "1";
+/// How a room entered the index when no curator submitted it: `"o"` means
+/// auto-discovered solely on the owner's `public_admission.listed == true`
+/// opt-in, so `room-refresh` must delist it if `public_admission` is later
+/// cleared (`listed == None`) as well as when `listed == Some(false)`.
+pub const EXT_SUBMISSION_BASIS: &str = "sb";
+pub const SUBMISSION_OPT_IN: &str = "o";
 
 /// A listing is re-stamped as verified at most this often when nothing else
 /// changed, so a refresh sweep does not republish every room on every run.
@@ -158,6 +164,16 @@ pub fn new_entry(
     })
 }
 
+/// True when `e` was auto-added solely on the owner's `listed == true` opt-in
+/// (never explicitly submitted by a curator), so refreshing it requires
+/// `listed == Some(true)` to continue holding (`submitted = false`).
+pub fn requires_listed_opt_in(e: &IndexEntry) -> bool {
+    e.ext
+        .as_ref()
+        .and_then(|m| m.get(EXT_SUBMISSION_BASIS))
+        .is_some_and(|v| v == SUBMISSION_OPT_IN)
+}
+
 /// The stored `cv`, if the entry has one.
 pub fn stored_config_version(e: &IndexEntry) -> Option<u32> {
     e.ext.as_ref()?.get(EXT_CONFIG_VERSION)?.parse().ok()
@@ -187,6 +203,21 @@ pub fn next_entry(
     ch: Option<&Characterization>,
     now: u64,
 ) -> Result<Option<IndexEntry>, String> {
+    next_entry_with_promotion(current, desc, ch, false, now)
+}
+
+/// Like [`next_entry`], additionally handling explicit curator promotion
+/// (`promote_opt_in = true`, clearing `ext.sb = "o"`) and invalidating a
+/// crawler-added opt-in room's one-time safety classification if its owner
+/// renames the room (`class` becomes `None`, hiding the room under safe search
+/// until re-classified).
+pub fn next_entry_with_promotion(
+    current: &IndexEntry,
+    desc: &RoomDescriptor,
+    ch: Option<&Characterization>,
+    promote_opt_in: bool,
+    now: u64,
+) -> Result<Option<IndexEntry>, String> {
     let cv = desc.configuration_version;
     if let Some(stored) = stored_config_version(current) {
         if cv < stored {
@@ -199,7 +230,15 @@ pub fn next_entry(
         Some(c) => (c.text.clone(), Some(c.source)),
         None => (current.snippet.clone(), snippet_source(current)),
     };
-    let ext = ext_for(current.ext.as_ref(), cv, src);
+    let mut ext = ext_for(current.ext.as_ref(), cv, src);
+    if promote_opt_in {
+        ext.remove(EXT_SUBMISSION_BASIS);
+    }
+    let class = if requires_listed_opt_in(current) && current.title != desc.name {
+        None
+    } else {
+        current.class.clone()
+    };
     let live_and_fresh = current.verified.as_ref().is_some_and(|v| {
         v.status.as_str() == VerifyStatus::LIVE
             && now.saturating_sub(v.last_verified_at) < REVERIFY_AFTER_SECS
@@ -207,6 +246,7 @@ pub fn next_entry(
     if current.title == desc.name
         && current.snippet == snippet
         && current.ext.as_ref() == Some(&ext)
+        && current.class == class
         && live_and_fresh
     {
         return Ok(None);
@@ -218,6 +258,7 @@ pub fn next_entry(
             .ok_or("entry version would overflow")?,
         title: desc.name.clone(),
         snippet,
+        class,
         ext: Some(ext),
         verified: Some(verified_live(now)),
         ..current.clone()

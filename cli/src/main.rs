@@ -363,11 +363,25 @@ enum Cmd {
         tags: String,
         #[arg(long)]
         featured: bool,
+        /// Require the room owner's signed `public_admission.listed == true`
+        /// opt-in (used by `atlas-crawler` auto-discovery).
+        #[arg(long)]
+        require_listed: bool,
         /// Print what would be published without sending it.
         #[arg(long)]
         dry_run: bool,
         #[command(flatten)]
         class: ClassArgs,
+    },
+    /// Inspect a River room for automatic crawler discovery (`listed == true`
+    /// required) without modifying the index.
+    RoomInspect {
+        /// Room owner verifying key, base58 (the full key).
+        owner: String,
+        #[arg(long)]
+        state_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Re-read listed rooms and publish what changed: renames, a room going
     /// private or opting out (delisted), and `verified` renewals. A read that
@@ -562,6 +576,7 @@ async fn main() -> Result<()> {
             characterization_source,
             tags,
             featured,
+            require_listed,
             dry_run,
             class,
         } => {
@@ -574,11 +589,17 @@ async fn main() -> Result<()> {
                 *characterization_source,
                 tags,
                 *featured,
+                *require_listed,
                 *dry_run,
                 class,
             )
             .await
         }
+        Cmd::RoomInspect {
+            owner,
+            state_file,
+            json,
+        } => room_cmds::room_inspect(&cli, &dir, owner, state_file.as_ref(), *json).await,
         Cmd::RoomRefresh {
             owner,
             state_file,

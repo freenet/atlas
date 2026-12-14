@@ -10,7 +10,8 @@ use ed25519_dalek::VerifyingKey;
 
 use crate::eligibility::{room_locator, Decision};
 use crate::entry::{
-    mark_unreachable, new_entry, next_entry, stored_config_version, Characterization, ROOM_KIND,
+    mark_unreachable, new_entry, next_entry_with_promotion, stored_config_version,
+    Characterization, ROOM_KIND,
 };
 
 /// Options only used when a room is minted for the first time.
@@ -105,6 +106,20 @@ pub fn plan(
     mint: &MintOptions,
     now: u64,
 ) -> Result<Plan, String> {
+    plan_with_promotion(state, owner, decision, ch, mint, false, now)
+}
+
+/// Like [`plan`], with `promote_opt_in = true` when a curator explicitly submits
+/// an already-indexed opt-in room via `atlasctl room-add <owner>`.
+pub fn plan_with_promotion(
+    state: &IndexState,
+    owner: &VerifyingKey,
+    decision: &Decision,
+    ch: Option<&Characterization>,
+    mint: &MintOptions,
+    promote_opt_in: bool,
+    now: u64,
+) -> Result<Plan, String> {
     let existing = live_for(state, owner);
     let max_cv = max_stored_cv(&existing);
     let mut actions = Vec::new();
@@ -146,12 +161,22 @@ pub fn plan(
                     actions.push(Action::Add(Box::new(e)));
                 }
                 Some((canon, dupes)) => {
-                    match next_entry(canon, desc, ch, now)? {
+                    match next_entry_with_promotion(canon, desc, ch, promote_opt_in, now)? {
                         Some(e) => {
-                            notes.push(if e.title != canon.title {
-                                format!("rename {:?} -> {:?}", canon.title, e.title)
-                            } else {
-                                format!("update {:?}", e.title)
+                            let promoted =
+                                promote_opt_in && crate::entry::requires_listed_opt_in(canon);
+                            notes.push(match (e.title != canon.title, promoted) {
+                                (true, true) => format!(
+                                    "rename {:?} -> {:?} (promoted to curator-submitted)",
+                                    canon.title, e.title
+                                ),
+                                (true, false) => {
+                                    format!("rename {:?} -> {:?}", canon.title, e.title)
+                                }
+                                (false, true) => {
+                                    format!("promote {:?} to curator-submitted", e.title)
+                                }
+                                (false, false) => format!("update {:?}", e.title),
                             });
                             actions.push(Action::Update(Box::new(e)));
                         }
