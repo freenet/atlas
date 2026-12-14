@@ -44,6 +44,12 @@ pub const EXT_SNIPPET_SRC: &str = "ss";
 pub const EXT_CONFIG_VERSION: &str = "cv";
 pub const EXT_SCHEMA: &str = "rv";
 pub const SCHEMA_VERSION: &str = "1";
+/// How a room entered the index when no curator submitted it: `"o"` means
+/// auto-discovered solely on the owner's `public_admission.listed == true`
+/// opt-in, so `room-refresh` must delist it if `public_admission` is later
+/// cleared (`listed == None`) as well as when `listed == Some(false)`.
+pub const EXT_SUBMISSION_BASIS: &str = "sb";
+pub const SUBMISSION_OPT_IN: &str = "o";
 
 /// A listing is re-stamped as verified at most this often when nothing else
 /// changed, so a refresh sweep does not republish every room on every run.
@@ -156,6 +162,16 @@ pub fn new_entry(
         verified: Some(verified_live(now)),
         ext: Some(ext_for(extra_ext.as_ref(), desc.configuration_version, src)),
     })
+}
+
+/// True when `e` was auto-added solely on the owner's `listed == true` opt-in
+/// (never explicitly submitted by a curator), so refreshing it requires
+/// `listed == Some(true)` to continue holding (`submitted = false`).
+pub fn requires_listed_opt_in(e: &IndexEntry) -> bool {
+    e.ext
+        .as_ref()
+        .and_then(|m| m.get(EXT_SUBMISSION_BASIS))
+        .is_some_and(|v| v == SUBMISSION_OPT_IN)
 }
 
 /// The stored `cv`, if the entry has one.

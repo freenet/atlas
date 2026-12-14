@@ -104,16 +104,29 @@ fn percent_decode_fully(input: &[u8]) -> Vec<u8> {
     cur
 }
 
-fn decoded_has_invitation(s: &str) -> bool {
+fn decoded_has_unredacted_invitation(s: &str) -> bool {
     let mut dec = percent_decode_fully(s.as_bytes());
     dec.make_ascii_lowercase();
     let needle = b"invitation=";
-    dec.windows(needle.len()).enumerate().any(|(i, w)| {
-        w == needle && (i == 0 || matches!(dec[i - 1], b'?' | b'&' | b'#' | b';' | b'/'))
-    })
+    let redacted = b"[redacted]";
+    for (i, w) in dec.windows(needle.len()).enumerate() {
+        if w != needle {
+            continue;
+        }
+        if i > 0 && !matches!(dec[i - 1], b'?' | b'&' | b'#' | b';' | b'/') {
+            continue;
+        }
+        let val = &dec[i + needle.len()..];
+        if val.starts_with(redacted) {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
-/// Redact any `invitation=` secret values in `s` (raw, mixed-case, or percent-encoded).
+/// Redact any `invitation=` secret values in `s` (raw, mixed-case, or percent-encoded)
+/// without truncating surrounding prose.
 pub fn redact_invitation_secrets(s: &str) -> String {
     let lower = s.to_ascii_lowercase();
     let mut out = String::with_capacity(s.len());
@@ -151,15 +164,44 @@ pub fn redact_invitation_secrets(s: &str) -> String {
         }
     }
     out.push_str(&s[cursor..]);
-    if decoded_has_invitation(&out) {
-        if let Some(q) = out.find(['?', '#', '%']) {
-            out.truncate(q);
-            out.push_str("?[REDACTED]");
-        } else {
-            return "[REDACTED]".to_string();
-        }
+    if !decoded_has_unredacted_invitation(&out) {
+        return out;
     }
-    out
+    // Obfuscated key spelling (such as `%69nvitation%3dSECRET`): redact only
+    // the whitespace-free token that carries it so surrounding prose survives.
+    let mut rebuilt = String::with_capacity(out.len());
+    let mut idx = 0;
+    while idx < out.len() {
+        let rest = &out[idx..];
+        if let Some(ws_len) = rest
+            .chars()
+            .next()
+            .filter(|c| c.is_whitespace())
+            .map(char::len_utf8)
+        {
+            rebuilt.push_str(&rest[..ws_len]);
+            idx += ws_len;
+            continue;
+        }
+        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok = &rest[..tok_len];
+        if decoded_has_unredacted_invitation(tok) {
+            if let Some(q) = tok.find(['?', '#', '%']) {
+                if tok.as_bytes()[q] == b'%' {
+                    rebuilt.push_str(&tok[..q]);
+                } else {
+                    rebuilt.push_str(&tok[..=q]);
+                }
+                rebuilt.push_str("[REDACTED]");
+            } else {
+                rebuilt.push_str("[REDACTED]");
+            }
+        } else {
+            rebuilt.push_str(tok);
+        }
+        idx += tok_len;
+    }
+    rebuilt
 }
 
 #[cfg(test)]
@@ -236,5 +278,19 @@ mod tests {
         // A trailing separator is never emitted.
         let got = sanitize_line("ab cd", 3).unwrap();
         assert_eq!(got, "ab");
+    }
+
+    #[test]
+    fn redaction_preserves_surrounding_prose_and_subsequent_params() {
+        assert_eq!(
+            redact_invitation_secrets("x#INVITATION%3dABC&y=1"),
+            "x#INVITATION%3d[REDACTED]&y=1"
+        );
+        assert_eq!(
+            redact_invitation_secrets(
+                "Anyone here? join https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?%69nvitation%3dSECRET99 and chat"
+            ),
+            "Anyone here? join https://freenet.org/open#[REDACTED] and chat"
+        );
     }
 }

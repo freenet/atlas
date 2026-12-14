@@ -5733,8 +5733,8 @@ fn index_locator(
         Some(RoomTarget::RegistryUnavailable) => {
             return Err(UnresolvableApp.into());
         }
-        Some(RoomTarget::NonRiverContainer) => {
-            let reason = "room link does not point at the registered river container";
+        Some(RoomTarget::UnmappedRoomQuery) => {
+            let reason = "room query link did not match the registered river link template";
             if !log.record(loc, Outcome::RoomNotEligible, reason, now) {
                 bail!(
                     "decision log unwritable; leaving {loc} queued rather than \
@@ -5787,7 +5787,7 @@ fn index_locator(
 enum RoomTarget {
     Room { canon_loc: String, owner: String },
     RegistryUnavailable,
-    NonRiverContainer,
+    UnmappedRoomQuery,
 }
 
 fn classify_room_target(loc: &str, registry: &AppRegistryView) -> Option<RoomTarget> {
@@ -5805,12 +5805,15 @@ fn classify_room_target(loc: &str, registry: &AppRegistryView) -> Option<RoomTar
             });
         }
     }
-    if loc.starts_with("freenet:") && loc.contains("/?room=") {
-        let river_registered = registry.apps.iter().any(|a| a.slug == "river");
-        if registry.all_named_containers.is_empty() || !river_registered {
-            return Some(RoomTarget::RegistryUnavailable);
+    let before_frag = loc.split('#').next().unwrap_or(loc);
+    if let Some(rest) = before_frag.strip_prefix("freenet:") {
+        if split_freenet(rest).1.starts_with("/?room=") {
+            let river_registered = registry.apps.iter().any(|a| a.slug == "river");
+            if registry.all_named_containers.is_empty() || !river_registered {
+                return Some(RoomTarget::RegistryUnavailable);
+            }
+            return Some(RoomTarget::UnmappedRoomQuery);
         }
-        return Some(RoomTarget::NonRiverContainer);
     }
     None
 }
@@ -5824,6 +5827,9 @@ enum RoomInspectJson {
     AlreadyIndexed {
         #[allow(dead_code)]
         subject_id: String,
+    },
+    Collision {
+        reason: String,
     },
     Excluded {
         reason: String,
@@ -5871,7 +5877,7 @@ fn index_room_locator(
             eprintln!("  room {canon_loc} is already indexed; skipping");
             return Ok(Verdict::Refused);
         }
-        RoomInspectJson::InvalidOwner { reason } | RoomInspectJson::Excluded { reason } => {
+        RoomInspectJson::InvalidOwner { reason } | RoomInspectJson::Collision { reason } => {
             let clean_reason = redact_secrets(&reason);
             eprintln!("  not indexed: {canon_loc} ({clean_reason})");
             if !log.record(canon_loc, Outcome::RoomNotEligible, &clean_reason, now) {
@@ -5881,6 +5887,14 @@ fn index_room_locator(
                 );
             }
             return Ok(Verdict::Refused);
+        }
+        RoomInspectJson::Excluded { reason } => {
+            // Mutable owner setting (`listed == false`, `listed == None`,
+            // `Private`, etc.): fail transiently so the room enters quarantine
+            // backoff rather than `crawler-seen.txt` and is picked up once its
+            // owner opts into listing (spending zero LLM tokens meanwhile).
+            let clean_reason = redact_secrets(&reason);
+            bail!("room is not currently eligible ({clean_reason})");
         }
         RoomInspectJson::Eligible { text, .. } => text,
     };
@@ -5924,10 +5938,10 @@ fn add_room_entry(cli: &Cli, owner: &str, loc: &str, d: &Described) -> Result<()
     }
     cmd.arg("room-add");
     cmd.arg("--require-listed");
-    if !d.snippet.is_empty() {
-        cmd.arg(format!("--characterization={}", d.snippet));
-        cmd.arg("--characterization-source=llm");
-    }
+    // `d.snippet` is deliberately NOT published on auto-added rooms: the safety
+    // check inspects the owner's description and latest messages, so a one-off
+    // LLM snippet can paraphrase the owner's description into the index (where
+    // it would outlive edits; see FREENET.md and atlas#84).
     if !d.tags.is_empty() {
         let tags: Vec<String> = d
             .tags
@@ -7667,9 +7681,9 @@ fn map_or_collapse(loc: String, registry: &AppRegistryView) -> String {
 /// client-side navigation within whatever the path already served, never a
 /// second document. (This is specifically about the fragment, not the query:
 /// appending `?__sandbox=1` DOES select a different server response, which
-/// matters elsewhere in this file — but it never reaches here, because
-/// `normalize_href` already strips any query off a `freenet:` locator before
-/// this function ever sees one.)
+/// matters elsewhere in this file, whereas `normalize_href` strips every query
+/// other than a canonical `/?room=` off a `freenet:` locator before this
+/// function sees one.)
 ///
 /// Deliberately NOT applied when `contract_id` belongs to a REGISTERED app —
 /// even one THIS locator failed to match (a too-short resource handle, a prefix
@@ -7801,6 +7815,7 @@ fn has_invitation_param(s: &str) -> bool {
     let mut dec = percent_decode_fully(s.as_bytes());
     dec.make_ascii_lowercase();
     let key = b"invitation";
+    let redacted = b"[redacted]";
     for (i, w) in dec.windows(key.len()).enumerate() {
         if w != key {
             continue;
@@ -7811,6 +7826,9 @@ fn has_invitation_param(s: &str) -> bool {
         }
         let after = i + key.len();
         if dec.get(after) == Some(&b'=') {
+            if dec[after + 1..].starts_with(redacted) {
+                continue;
+            }
             return true;
         }
         // Also catch keyless `?invitation` / `&invitation&...` in query/fragment.
@@ -7881,24 +7899,27 @@ fn normalize_contract_target(id: &str, rest: &str) -> Option<(String, &'static s
     // link onto River itself. Other queries (`?__sandbox=1`, `?q=1`) are
     // dropped so gateway and share-link spellings of one website converge.
     if let Some(query) = opt_query {
-        let mut room_val: Option<&str> = None;
         let mut saw_room = false;
+        let mut decoded_room: Option<String> = None;
         for part in query.split('&') {
             if part.is_empty() {
                 continue;
             }
             let (k, v) = part.split_once('=').unwrap_or((part, ""));
-            if k == "room" {
+            if percent_decode_fully(k.as_bytes()) == b"room" {
                 saw_room = true;
-                match room_val {
-                    None => room_val = Some(v),
-                    Some(prev) if prev == v => {}
+                let Ok(dv) = String::from_utf8(percent_decode_fully(v.as_bytes())) else {
+                    return None;
+                };
+                match &decoded_room {
+                    None => decoded_room = Some(dv),
+                    Some(prev) if prev == &dv => {}
                     Some(_) => return None,
                 }
             }
         }
         if saw_room {
-            let v = room_val?;
+            let v = decoded_room.as_deref()?;
             if path != "/"
                 || v.len() < MIN_APP_RESOURCE_LEN
                 || v.len() > 64
@@ -7995,14 +8016,16 @@ fn normalize_href(href: &str) -> Option<(String, &'static str)> {
         .is_some_and(|p| p.eq_ignore_ascii_case(OPEN_ORIGIN))
     {
         let after_origin = &href[OPEN_ORIGIN.len()..];
-        let raw = after_origin
+        if let Some(raw) = after_origin
             .strip_prefix("/open#")
-            .or_else(|| after_origin.strip_prefix("/open/#"))?;
-        let id_end = raw.find(|c: char| !is_base58(c)).unwrap_or(raw.len());
-        if !matches!(id_end, 43 | 44) {
-            return None;
+            .or_else(|| after_origin.strip_prefix("/open/#"))
+        {
+            let id_end = raw.find(|c: char| !is_base58(c)).unwrap_or(raw.len());
+            if !matches!(id_end, 43 | 44) {
+                return None;
+            }
+            return normalize_contract_target(&raw[..id_end], &raw[id_end..]);
         }
-        return normalize_contract_target(&raw[..id_end], &raw[id_end..]);
     }
 
     // 3. Gateway `/v1/contract/web/<id><rest>` URL on any `http(s)://` host,
@@ -8517,15 +8540,42 @@ fn redact_secrets(s: &str) -> String {
         }
     }
     out.push_str(&s[cursor..]);
-    if has_invitation_param(&out) {
-        if let Some(q) = out.find(['?', '#', '%']) {
-            out.truncate(q);
-            out.push_str("?[REDACTED]");
-        } else {
-            return "[REDACTED]".to_string();
-        }
+    if !has_invitation_param(&out) {
+        return out;
     }
-    out
+    let mut rebuilt = String::with_capacity(out.len());
+    let mut idx = 0;
+    while idx < out.len() {
+        let rest = &out[idx..];
+        if let Some(ws_len) = rest
+            .chars()
+            .next()
+            .filter(|c| c.is_whitespace())
+            .map(char::len_utf8)
+        {
+            rebuilt.push_str(&rest[..ws_len]);
+            idx += ws_len;
+            continue;
+        }
+        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok = &rest[..tok_len];
+        if has_invitation_param(tok) {
+            if let Some(q) = tok.find(['?', '#', '%']) {
+                if tok.as_bytes()[q] == b'%' {
+                    rebuilt.push_str(&tok[..q]);
+                } else {
+                    rebuilt.push_str(&tok[..=q]);
+                }
+                rebuilt.push_str("[REDACTED]");
+            } else {
+                rebuilt.push_str("[REDACTED]");
+            }
+        } else {
+            rebuilt.push_str(tok);
+        }
+        idx += tok_len;
+    }
+    rebuilt
 }
 
 /// Describe and safety-rate a page with the LLM.
@@ -8548,7 +8598,8 @@ fn describe_llm(
 ) -> Result<Described> {
     let system = DESCRIBE_SYSTEM_PROMPT;
     // char-based truncation: a byte slice can land inside a multibyte char and panic.
-    let truncated: String = text.chars().take(LLM_TEXT_CHARS).collect();
+    let redacted_text = redact_secrets(text);
+    let truncated: String = redacted_text.chars().take(LLM_TEXT_CHARS).collect();
     let user = describe_user_text(&bare_locator(url), &truncated);
     // Estimated BEFORE the request, so that every way out of this function from
     // here on carries a charge.
@@ -9210,7 +9261,7 @@ fn forget_locators(
         let name = match t.canon.as_ref() {
             Some((c, _)) => c.as_str(),
             None => {
-                sanitized = t.raw.replace(['\t', '\n', '\r'], " ");
+                sanitized = redact_secrets(&t.raw).replace(['\t', '\n', '\r'], " ");
                 sanitized.as_str()
             }
         };
@@ -17959,11 +18010,13 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
 
         let dir = tempfile::tempdir().unwrap();
         let calls_log = dir.path().join("atlasctl-calls.log");
         let fake_atlasctl = dir.path().join("fake-atlasctl.sh");
         let owner_unlisted = "DBn1JuVWAsJwXjmnNgDwsTS5sjkhW5jWAxGTnJ1WXJ5";
+        let owner_short = "AmcVD92D3Umore";
         let owner_existing = "9Y8SCSHK8mAGfGmcWA8yBrJgDbnFszqHKT25gfNSS6aN";
         let owner_unsafe = "4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4";
         let owner_good = "9Ebskq4y7NvJpTQTrF1FAxU8g6bR4Rhe4TRikXba55EJ";
@@ -17978,13 +18031,16 @@ mod tests {
                 "    if [[ \"$*\" == *\"{owner_unlisted}\"* ]]; then echo '{{\"status\":\"excluded\",\"owner\":\"{owner_unlisted}\",\"reason\":\"room is not listed for discovery\",\"configuration_version\":3}}'; exit 0; fi"
             ),
             &format!(
+                "    if [[ \"$*\" == *\"{owner_short}\"* ]]; then echo '{{\"status\":\"invalid_owner\",\"reason\":\"owner key is 10 bytes, expected 32\"}}'; exit 0; fi"
+            ),
+            &format!(
                 "    if [[ \"$*\" == *\"{owner_existing}\"* ]]; then echo '{{\"status\":\"already_indexed\",\"owner\":\"{owner_existing}\",\"subject_id\":\"3Qep4ijFMA2mW\"}}'; exit 0; fi"
             ),
             &format!(
                 "    if [[ \"$*\" == *\"{owner_unsafe}\"* ]]; then echo '{{\"status\":\"eligible\",\"owner\":\"{owner_unsafe}\",\"name\":\"Explicit Room\",\"configuration_version\":1,\"text\":\"Explicit adult room content\"}}'; exit 0; fi"
             ),
             &format!(
-                "    if [[ \"$*\" == *\"{owner_good}\"* ]]; then echo '{{\"status\":\"eligible\",\"owner\":\"{owner_good}\",\"name\":\"Rust Builders\",\"configuration_version\":2,\"text\":\"Public chat room about building Freenet apps in Rust.\"}}'; exit 0; fi"
+                "    if [[ \"$*\" == *\"{owner_good}\"* ]]; then echo '{{\"status\":\"eligible\",\"owner\":\"{owner_good}\",\"name\":\"Rust Builders\",\"configuration_version\":2,\"text\":\"Public chat room about Rust. Pasted https://x/?invitation=LEAK_FROM_INSPECT_77 in chat.\"}}'; exit 0; fi"
             ),
             "    ;;",
             "  *room-add*) exit 0 ;;",
@@ -17999,9 +18055,11 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&fake_atlasctl, perms).unwrap();
 
+        let captured_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_requests);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let _server = std::thread::spawn(move || {
+        let server = std::thread::spawn(move || {
             let responses = [
                 r#"{"choices":[{"message":{"content":"{\"title\":\"Explicit Room\",\"snippet\":\"Adult room.\",\"tags\":[\"nsfw\"],\"suitable_for_general_audience\":false,\"volatility\":\"feed\",\"distributes_complete_works\":false,\"distinct_rightsholders\":0,\"claims_own_authorship\":false,\"release_markers\":false,\"recognized_commercial_work\":false}"}}],"usage":{"prompt_tokens":80,"completion_tokens":40}}"#,
                 r#"{"choices":[{"message":{"content":"{\"title\":\"Rust Builders\",\"snippet\":\"Public channel for developers building Freenet applications in Rust.\",\"tags\":[\"rust\",\"freenet\"],\"suitable_for_general_audience\":true,\"volatility\":\"feed\",\"distributes_complete_works\":false,\"distinct_rightsholders\":0,\"claims_own_authorship\":false,\"release_markers\":false,\"recognized_commercial_work\":false}"}}],"usage":{"prompt_tokens":90,"completion_tokens":45}}"#,
@@ -18010,8 +18068,36 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
+                // Read headers + full Content-Length body before closing so the
+                // kernel never sends TCP RST on a multi-kilobyte prompt.
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(hend) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdrs = String::from_utf8_lossy(&raw[..hend]).to_ascii_lowercase();
+                            let clen = hdrs
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            expected_total = Some(hend + 4 + clen);
+                        }
+                    }
+                    if expected_total.is_some_and(|tot| raw.len() >= tot) {
+                        break;
+                    }
+                }
+                captured_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).into_owned());
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -18049,9 +18135,11 @@ mod tests {
         let mut log = DecisionLog::open(&decisions_path);
         let mut dedup = DedupState::new(&dir.path().join("fp.txt"), &dir.path().join("dups.txt"));
 
-        // 1. Unlisted room: refused with 0 LLM calls.
+        // 1. Unlisted room (`Excluded`): returns transient `Err` (NOT `Ok(Verdict::Refused)`),
+        // spending 0 LLM tokens and keeping it OUT of `crawler-seen.txt` so it backs off
+        // through quarantine and is picked up if the owner later sets `listed = true`.
         let mut usage = None;
-        let v1 = index_locator(
+        let unlisted_err = index_locator(
             &cli,
             &client,
             Some("test-key"),
@@ -18067,13 +18155,43 @@ mod tests {
             &mut dedup,
             1000,
         )
-        .unwrap();
-        assert!(matches!(v1, Verdict::Refused));
+        .expect_err("unlisted room must not return Ok/seen");
+        assert!(
+            unlisted_err
+                .to_string()
+                .contains("not listed for discovery"),
+            "{unlisted_err:#}"
+        );
         assert!(usage.is_none(), "unlisted room must spend zero LLM tokens");
+        assert!(!is_gone_for_good(&unlisted_err));
+        assert!(defer_cause(&unlisted_err).is_none());
+        assert!(!is_deterministic_refusal(&unlisted_err));
 
-        // 2. Already-indexed room: skipped with 0 LLM calls.
+        // 2. Permanently invalid owner key (short handle): permanently refused (`Ok(Verdict::Refused)`).
         let mut usage = None;
-        let v2 = index_locator(
+        let v_short = index_locator(
+            &cli,
+            &client,
+            Some("test-key"),
+            "gpt-4.1-mini",
+            "http://127.0.0.1:9",
+            &format!("app:river/{owner_short}"),
+            "site",
+            false,
+            &reg,
+            &mut baselines,
+            &mut usage,
+            &mut log,
+            &mut dedup,
+            1000,
+        )
+        .unwrap();
+        assert!(matches!(v_short, Verdict::Refused));
+        assert!(usage.is_none());
+
+        // 3. Already-indexed room: skipped with 0 LLM calls.
+        let mut usage = None;
+        let v_existing = index_locator(
             &cli,
             &client,
             Some("test-key"),
@@ -18090,15 +18208,40 @@ mod tests {
             1001,
         )
         .unwrap();
-        assert!(matches!(v2, Verdict::Refused));
+        assert!(matches!(v_existing, Verdict::Refused));
         assert!(
             usage.is_none(),
             "already-indexed room must spend zero LLM tokens"
         );
 
-        // 3. Listed room failing LLM safety gate: refused, never added.
+        // 4. Missing OPENAI_API_KEY on an eligible room (even if `trusted == true`):
+        // fails rather than publishing an unclassified room hidden by safe search.
         let mut usage = None;
-        let v3 = index_locator(
+        let no_key_err = index_locator(
+            &cli,
+            &client,
+            None,
+            "gpt-4.1-mini",
+            "http://127.0.0.1:9",
+            &format!("app:river/{owner_good}"),
+            "site",
+            true,
+            &reg,
+            &mut baselines,
+            &mut usage,
+            &mut log,
+            &mut dedup,
+            1001,
+        )
+        .expect_err("eligible room without OPENAI_API_KEY must not be added unrated");
+        assert!(
+            no_key_err.to_string().contains("OPENAI_API_KEY"),
+            "{no_key_err}"
+        );
+
+        // 5. Listed room failing LLM safety gate: refused, never added.
+        let mut usage = None;
+        let v_unsafe = index_locator(
             &cli,
             &client,
             Some("test-key"),
@@ -18115,17 +18258,16 @@ mod tests {
             1002,
         )
         .unwrap();
-        assert!(matches!(v3, Verdict::Refused));
+        assert!(matches!(v_unsafe, Verdict::Refused));
         assert!(
             usage.is_some(),
             "eligible room must be safety-rated by the LLM"
         );
 
-        // 4. Listed room passing LLM safety gate (even if queued in unmapped
-        // `freenet:<RIVER>/?room=` form): added via `atlasctl room-add --require-listed`
-        // with general landing classification!
+        // 6. Listed room passing LLM safety gate: added via `atlasctl room-add --require-listed`
+        // with general landing classification and WITHOUT publishing an LLM snippet paraphrase!
         let mut usage = None;
-        let v4 = index_locator(
+        let v_good = index_locator(
             &cli,
             &client,
             Some("test-key"),
@@ -18142,8 +18284,20 @@ mod tests {
             1003,
         )
         .unwrap();
-        assert!(matches!(v4, Verdict::Indexed));
+        assert!(matches!(v_good, Verdict::Indexed));
         assert!(usage.is_some());
+
+        server.join().unwrap();
+
+        // Crawler's own defence-in-depth redaction must have stripped LEAK_FROM_INSPECT_77
+        // before sending the room text to OpenAI.
+        let reqs = captured_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            !reqs[1].contains("LEAK_FROM_INSPECT_77"),
+            "crawler leaked unredacted secret to OpenAI: {}",
+            reqs[1]
+        );
 
         let calls = fs::read_to_string(&calls_log).unwrap();
         let add_calls: Vec<&str> = calls.lines().filter(|l| l.contains("room-add")).collect();
@@ -18157,8 +18311,8 @@ mod tests {
         assert!(add_calls[0].contains("--adult-sections=false"), "{calls}");
         assert!(add_calls[0].contains("--volatility=feed"), "{calls}");
         assert!(
-            add_calls[0].contains("--characterization-source=llm"),
-            "{calls}"
+            !add_calls[0].contains("--characterization="),
+            "auto-added rooms must not publish a one-off LLM paraphrase into snippet: {calls}"
         );
         assert!(add_calls[0].contains(owner_good), "{calls}");
         assert!(
@@ -18166,11 +18320,12 @@ mod tests {
             "unsafe room must not be added: {calls}"
         );
         let decisions = fs::read_to_string(&decisions_path).unwrap();
-        assert!(
-            decisions.contains("not listed for discovery"),
-            "{decisions}"
-        );
+        assert!(decisions.contains("expected 32"), "{decisions}");
         assert!(decisions.contains("not-suitable"), "{decisions}");
+        assert!(
+            !decisions.contains(owner_unlisted),
+            "transiently unlisted room must go to retry/quarantine, not final decisions: {decisions}"
+        );
     }
 
     #[test]
@@ -18197,8 +18352,7 @@ mod tests {
         let mut dedup = DedupState::new(&dir.path().join("fp.txt"), &dir.path().join("dups.txt"));
         const ROOM_OWNER: &str = "9Y8SCSHK8mAGfGmcWA8yBrJgDbnFszqHKT25gfNSS6aN";
 
-        // 1. Empty registry (atlasctl apps failed): deferred as UnresolvableApp,
-        // never sent to website fetch_site.
+        // 1. Empty registry: deferred as UnresolvableApp, never sent to website fetch_site.
         let mut usage = None;
         let err = index_locator(
             &cli,
@@ -18219,8 +18373,7 @@ mod tests {
         .expect_err("must defer when app registry is unavailable");
         assert_eq!(defer_cause(&err), Some(DeferCause::UnresolvableApp));
 
-        // 2. Non-River container carrying `/?room=`: refused as RoomNotEligible,
-        // never sent to website fetch_site.
+        // 2. Non-River container carrying `/?room=`: refused as RoomNotEligible.
         let mut usage = None;
         let v = index_locator(
             &cli,
@@ -18242,10 +18395,220 @@ mod tests {
         assert!(matches!(v, Verdict::Refused));
         let decisions = fs::read_to_string(&decisions_path).unwrap();
         assert!(decisions.contains("room-not-eligible"), "{decisions}");
+
+        // 3. `/?room=` inside a `#fragment` on an ordinary SPA (`freenet:<ID>/#/chat/?room=...`)
+        // is NOT a query parameter and must NOT be misclassified as a room query target.
+        assert!(classify_room_target(
+            &format!("freenet:{ID}/#/chat/?room={ROOM_OWNER}"),
+            &delta_and_river_registry()
+        )
+        .is_none());
+
+        // 4. `crawl_hub` refuses room locators immediately without making any HTTP fetch.
+        let mut pending = Pending::load(&dir.path().join("pending.txt"));
+        let seen = HashSet::new();
+        assert_eq!(
+            crawl_hub(
+                &cli,
+                &client,
+                "http://127.0.0.1:9",
+                &format!("https://freenet.org/open#{RIVER}/?room={ROOM_OWNER}"),
+                &seen,
+                &mut pending,
+                &delta_and_river_registry(),
+            ),
+            0
+        );
+        assert_eq!(
+            crawl_hub(
+                &cli,
+                &client,
+                "http://127.0.0.1:9",
+                &format!("app:river/{ROOM_OWNER}"),
+                &seen,
+                &mut pending,
+                &delta_and_river_registry(),
+            ),
+            0
+        );
+        assert_eq!(pending.len(), 0);
     }
 
     #[test]
+    fn website_dedup_and_dedup_backfill_skip_room_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_atlasctl = dir.path().join("fake-atlasctl.sh");
+        let site_loc = format!("freenet:{ID}/");
+        let room_loc = "app:river/9Y8SCSHK8mAGfGmcWA8yBrJgDbnFszqHKT25gfNSS6aN";
+        let owner_a = "aa".repeat(32);
+        let arch_a = "11".repeat(32);
+        let owner_b = "bb".repeat(32);
+        let arch_b = "22".repeat(32);
+        let show_json = serde_json::json!([
+            {
+                "subject_id": "sub_site",
+                "version": 1,
+                "locator": site_loc,
+                "kind": "Site",
+                "added_at": 100
+            },
+            {
+                "subject_id": "sub_room",
+                "version": 1,
+                "locator": room_loc,
+                "kind": "Room",
+                "added_at": 200
+            }
+        ]);
+        let apps_json = serde_json::json!({
+            "version": 1,
+            "apps": {
+                "river": {
+                    "contract_id": RIVER,
+                    "display_name": "River",
+                    "link_template": "/?room={resource}{path}"
+                }
+            }
+        });
+        let info_json = serde_json::json!({
+            "owner": owner_a,
+            "archive": arch_a
+        });
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -eu\n\
+             case \"$*\" in\n\
+               *\"show --json\"*) cat <<'JSON'\n{show_json}\nJSON\n                 exit 0 ;;\n\
+               *\"apps --json\"*) cat <<'JSON'\n{apps_json}\nJSON\n                 exit 0 ;;\n\
+               *\"contract-info\"*) cat <<'JSON'\n{info_json}\nJSON\n                 exit 0 ;;\n\
+             esac\n\
+             exit 1\n"
+        );
+        fs::write(&fake_atlasctl, script).unwrap();
+        let mut perms = fs::metadata(&fake_atlasctl).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_atlasctl, perms).unwrap();
+
+        // Fake node renderer that records a sentinel file if ever asked to render
+        // `app:river/` or `RIVER`, and returns valid renderer JSON for `ID`.
+        let room_rendered_sentinel = dir.path().join("rendered-room");
+        let fake_node = dir.path().join("fake-node.sh");
+        let node_script = format!(
+            "#!/usr/bin/env bash\n\
+             if [[ \"$*\" == *\"river\"* || \"$*\" == *\"{RIVER}\"* ]]; then\n\
+               touch '{}'\n\
+               exit 88\n\
+             fi\n\
+             echo '{{\"html\":\"<html><title>Site</title><body>{}</body></html>\",\"text\":\"{}\"}}'\n",
+            room_rendered_sentinel.display(),
+            "word ".repeat(80),
+            "word ".repeat(80),
+        );
+        fs::write(&fake_node, node_script).unwrap();
+        let mut nperms = fs::metadata(&fake_node).unwrap().permissions();
+        nperms.set_mode(0o755);
+        fs::set_permissions(&fake_node, nperms).unwrap();
+        let fake_renderer = dir.path().join("render.js");
+        fs::write(&fake_renderer, "").unwrap();
+
+        let fp_path = dir.path().join("fp.txt");
+        let dup_path = dir.path().join("dups.txt");
+        let mut store = dedup::Store::fresh();
+        let site_fp = dedup::Fingerprint {
+            owner: Some(owner_a),
+            archive: Some(arch_a),
+            sketch: None,
+            page_sketch: None,
+        };
+        store
+            .record(
+                &fp_path,
+                dedup::Stored {
+                    locator: site_loc.clone(),
+                    first_seen: 100,
+                    print: site_fp,
+                },
+            )
+            .unwrap();
+
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--node",
+            "ws://127.0.0.1:9/v1/contract/command?encodingProtocol=native",
+            "--atlasctl",
+            fake_atlasctl.to_str().unwrap(),
+            "--node-bin",
+            fake_node.to_str().unwrap(),
+            "--renderer",
+            fake_renderer.to_str().unwrap(),
+            "--dedup-backfill",
+        ]);
+
+        // 1. `DedupState::check` excludes the `Room` entry from its live website set.
+        let mut dedup_state = DedupState::new(&fp_path, &dup_path);
+        let other_fp = dedup::Fingerprint {
+            owner: Some(owner_b),
+            archive: Some(arch_b),
+            sketch: None,
+            page_sketch: None,
+        };
+        assert!(dedup_state
+            .check(&cli, &format!("freenet:{}/", fid(19)), Some(&other_fp))
+            .unwrap()
+            .is_none());
+        let live_set = dedup_state.live.as_ref().unwrap().as_ref().unwrap();
+        assert!(live_set.contains(&site_loc));
+        assert!(
+            !live_set.contains(room_loc),
+            "Room entries must be excluded from website dedup live set"
+        );
+
+        // 2. `run_dedup_backfill` skips `Room` entries instead of fetching them as websites.
+        run_dedup_backfill(&cli, &fp_path).unwrap();
+        assert!(
+            !room_rendered_sentinel.exists(),
+            "run_dedup_backfill must never attempt to fetch or render a Room entry"
+        );
+        let reloaded = dedup::Store::load(&fp_path).unwrap();
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(reloaded.entries[0].locator, site_loc);
+    }
+    #[test]
     fn hostile_share_link_rest_characters_and_overlong_utf8_are_refused() {
+        const ROOM_OWNER: &str = "9Y8SCSHK8mAGfGmcWA8yBrJgDbnFszqHKT25gfNSS6aN";
+        // Gateway URLs on `freenet.org` or `freenet.org.example.com` fall through
+        // to the gateway recognizer, and percent-encoded `%72oom=` is recognized.
+        assert_eq!(
+            normalize_href(&format!("https://freenet.org/v1/contract/web/{ID}/")),
+            Some((format!("freenet:{ID}/"), "site"))
+        );
+        assert_eq!(
+            normalize_href(&format!(
+                "https://freenet.org.example.com/v1/contract/web/{ID}/"
+            )),
+            Some((format!("freenet:{ID}/"), "site"))
+        );
+        assert_eq!(
+            normalize_mapped(
+                &format!("https://try.freenet.org/v1/contract/web/{RIVER}/?%72oom={ROOM_OWNER}"),
+                &delta_and_river_registry()
+            ),
+            Some((format!("app:river/{ROOM_OWNER}"), "site"))
+        );
+        // Token-scoped redaction preserves surrounding prose and trailing params.
+        assert_eq!(
+            redact_secrets("x#INVITATION%3dABC&y=1"),
+            "x#INVITATION%3d[REDACTED]&y=1"
+        );
+        assert_eq!(
+            redact_secrets(
+                "Anyone here? join https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?%69nvitation%3dSECRET99 and chat"
+            ),
+            "Anyone here? join https://freenet.org/open#[REDACTED] and chat"
+        );
+
         for bad in [
             format!("https://freenet.org/open#{ID}/a b"),
             format!("https://freenet.org/open#{ID}/a\"b"),
@@ -18261,7 +18624,7 @@ mod tests {
             format!("https://freenet.org/open#{RIVER}/?room=short"),
             format!("https://freenet.org/open#{RIVER}/?room=0OIl0OIl0OIl"),
             format!("https://freenet.org/open#{RIVER}/?room=AmcVD92D3U&room=DWn4bEFfoo"),
-            format!("https://freenet.org/open#{RIVER}/subpath?room=9Y8SCSHK8mAGfGmcWA8yBrJgDbnFszqHKT25gfNSS6aN"),
+            format!("https://freenet.org/open#{RIVER}/subpath?room={ROOM_OWNER}"),
             format!("javascript://x/v1/contract/web/{ID}/"),
         ] {
             assert_eq!(normalize_href(&bad), None, "{bad:?} must be refused");

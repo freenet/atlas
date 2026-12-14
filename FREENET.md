@@ -55,16 +55,25 @@ words cannot outlive an edit.
 
 **Who is indexed.** Only rooms whose owner-signed configuration verifies
 (`verify_strict`) against the owner key in the locator, is `PrivacyMode::Public`
-with a plaintext name, and that a curator has submitted (`atlasctl room-add`).
-Owner self-announcement waits for river#974: the owner's opt-in is
-`Configuration.public_admission.listed` (river branch `feat/public-admission`,
-**pending until that merges**; no deployed configuration carries it yet). When it
-exists, `listed == false` always delists and `listed == true` stands in for the
-submission. A refresh delists a room that goes private, opts out, or whose
-owner-signed configuration this reader cannot parse (fail closed), ignores a read
-older than any listing for that owner (equal is not stale), and on an unreadable
-room only marks the entry `unreachable`, and only once it has gone 24 hours
-without a good read.
+with a plaintext name, and that either a curator has submitted
+(`atlasctl room-add`) or the owner has opted into discovery via
+`Configuration.public_admission.listed == true` (river#974). When `atlas-crawler`
+discovers a room link (`?room=<owner-key>` or `app:river/<owner-key>`), it checks
+the room with `atlasctl room-inspect`, safety-rates the room's public name,
+description, and up to 40 recent public messages (`invitation=` secrets
+redacted) with the LLM before adding, and publishes eligible general-audience
+rooms via `atlasctl room-add --require-listed --landing general` with an empty
+`snippet` (leaving the owner's description in room state and longitudinal
+summaries to [#84](https://github.com/freenet/atlas/issues/84)). Rooms added via
+`--require-listed` record `ext.sb = "o"`, so `room-refresh` delists them if
+`public_admission` is later cleared (`listed == None`) as well as when
+`listed == false` or the room goes private. Rooms that are not yet `listed == true`
+stay out of `crawler-seen.txt` and are re-checked on quarantine backoff so a
+later opt-in is picked up. A refresh also delists any room whose owner-signed
+configuration this reader cannot parse (fail closed), ignores a read older than
+any listing for that owner (equal is not stale), and on an unreadable room only
+marks the entry `unreachable`, and only once it has gone 24 hours without a good
+read.
 
 **Limits of the privacy gate, stated plainly.**
 - **Freshness.** The gate proves the configuration was signed by the owner, not
@@ -83,24 +92,28 @@ without a good read.
   cannot parse delists every room it touches (fail closed). The floor means an
   index of 3 rooms or fewer is not protected by the cap. `--dry-run` reports
   the would-delist count before the cap applies.
-- **Opt-out depends on the field name.** Until river#974 merges, the reader looks
-  for `public_admission` by name. If River ships a different name, an owner's
-  `listed == false` would read as "no policy" and the room would stay eligible,
-  because `room-add` and `room-refresh` always count as a submission. The golden
-  fixtures from the #974 branch fail if the name changes.
+- **Opt-out depends on the field name.** The reader looks for `public_admission`
+  by name. For curator-submitted rooms (`room-add` without `--require-listed`),
+  an absent policy (`listed == None`) remains eligible, whereas `listed == false`
+  always delists; for crawler-added opt-in rooms (`--require-listed`,
+  `ext.sb = "o"`), `listed == None` also delists on `room-refresh`. The golden
+  fixtures fail if the field name changes.
 - **Nothing schedules `room-refresh`** ([#88](https://github.com/freenet/atlas/issues/88)),
   so a room that goes private stays listed until someone runs it.
 
 ```bash
 atlasctl room-add <owner-key> --landing general --tags rust,chat \
-    --characterization "A busy channel for Rust learners."   # --dry-run to preview
-atlasctl room-refresh [<owner-key>]    # renames, going private, re-verification
+    --characterization "A busy channel for Rust learners."   # --require-listed for opt-in only
+atlasctl room-inspect <owner-key> [--json]                   # crawler eligibility + public text
+atlasctl room-refresh [<owner-key>]    # renames, going private, opt-out, re-verification
 atlasctl rooms [query] [--tag t] [--json] [--only-live] [--all]
 ```
 
-For links to resolve in the UI, the `river` app must be registered
-(`atlasctl app-set --app river ...`; tracked in [#86](https://github.com/freenet/atlas/issues/86)).
-Rooms stay hidden by safe search until classified ([#87](https://github.com/freenet/atlas/issues/87)).
+For room links to map and resolve in the UI, the `river` app must be registered
+with link template `/?room={resource}{path}` (`atlasctl app-set --app river ...`;
+tracked in [#86](https://github.com/freenet/atlas/issues/86)). Crawler-added
+rooms are safety-rated before publishing; manual `room-add` entries stay hidden
+by safe search until classified ([#87](https://github.com/freenet/atlas/issues/87)).
 
 ## Notes for integrators
 
