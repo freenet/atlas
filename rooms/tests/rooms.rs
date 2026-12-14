@@ -1576,7 +1576,7 @@ fn inspect_for_crawler_requires_listed_true_and_extracts_sanitized_public_text()
                     4,
                     1,
                     cbor(&TextMsg {
-                        text: "Join private test https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?invitation=SUPER_SECRET_INVITE_999",
+                        text: "Join private test https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?invitation=SUPER_SECRET_INVITE_999 and https://x/?invi\u{200B}tation=CF_SECRET_88",
                     }),
                 ),
             ],
@@ -1605,5 +1605,9 @@ fn inspect_for_crawler_requires_listed_true_and_extracts_sanitized_public_text()
     assert!(
         !text.contains("SUPER_SECRET_INVITE_999"),
         "invitation secret leaked: {text}"
+    );
+    assert!(
+        !text.contains("CF_SECRET_88"),
+        "zero-width Cf char must not bypass redaction: {text}"
     );
 }

@@ -5843,7 +5843,6 @@ enum RoomInspectJson {
         reason: String,
     },
     AlreadyIndexed {
-        #[allow(dead_code)]
         subject_id: String,
     },
     Collision {
@@ -5894,12 +5893,17 @@ fn index_room_locator(
         RoomInspectJson::AlreadyIndexed { subject_id } => {
             let safe_sid = redact_secrets(&subject_id);
             eprintln!("  room {canon_loc} is already indexed ({safe_sid}); skipping");
-            let _ = log.record(
+            if !log.record(
                 canon_loc,
                 Outcome::RoomNotEligible,
                 &format!("already indexed as {safe_sid}"),
                 now,
-            );
+            ) {
+                bail!(
+                    "decision log unwritable; leaving {canon_loc} queued rather than \
+                     refusing it with no record"
+                );
+            }
             return Ok(Verdict::Refused);
         }
         RoomInspectJson::InvalidOwner { reason } | RoomInspectJson::Collision { reason } => {
@@ -8160,29 +8164,19 @@ fn is_absolute_contract_path(path: &str) -> bool {
     matches!(rest, [d, b':', ..] if d.is_ascii_alphabetic())
 }
 
-/// Decode `%XX` escapes REPEATEDLY, until decoding changes nothing.
-///
-/// Decoding once is not enough, and no fixed number of passes is either,
-/// because the number of decodes is a property of the CONSUMER CHAIN rather
-/// than of this guard. The chain that broke a single-decode guard: the crawler
-/// asks the node for a page, the node decodes the path once and echoes it into
-/// the shell's iframe URL, and the browser then issues that as a second request
-/// which the node decodes again. So `%252e%252e%252f` survives one decode as
-/// the harmless-looking `%2e%2e%2f` and only becomes `../` on the second.
-///
-/// Rather than count the decodes for each consumer — which is how the previous
-/// four versions of this guard were each wrong — decode to a fixed point. That
-/// is at least as strong as any finite chain, so it stays correct even if a
-/// consumer adds a hop later.
-///
-/// Terminates: every pass that changes anything replaces a three-byte escape
-/// with one byte, so the length strictly decreases; the loop is additionally
-/// bounded by the input length as a belt.
 /// Maximum percent-decode passes before failing closed, matching
-/// `atlas_common::path::MAX_DECODE_PASSES` so deeply nested `%2525...` payloads
-/// stay linear `O(N)` instead of burning `O(N^2)` CPU.
+/// `atlas_common::path::MAX_DECODE_PASSES`.
+///
+/// Multi-hop consumers (the node echoing a decoded path into the shell's iframe
+/// URL, which the browser requests and the node decodes again) peel more than
+/// one `%XX` layer, so a single-pass decode misses `%252e%252e%252f`. Decoding
+/// to convergence up to `MAX_DECODE_PASSES` covers multi-hop chains in linear
+/// `O(N)` time, and failing closed when a 9th pass would still change the bytes
+/// prevents deeply nested `%2525...` inputs from burning `O(N^2)` CPU.
 const MAX_DECODE_PASSES: usize = 8;
 
+/// Decode `%XX` escapes until convergence within [`MAX_DECODE_PASSES`] passes,
+/// or return `None` when another pass would still change the bytes.
 fn percent_decode_bounded(input: &[u8]) -> Option<Vec<u8>> {
     let mut cur = input.to_vec();
     for _ in 0..MAX_DECODE_PASSES {
@@ -8540,8 +8534,6 @@ fn openai_chat_completions_url() -> String {
     "https://api.openai.com/v1/chat/completions".to_string()
 }
 
-/// Redact any `invitation=` secret values in `s` (raw, mixed-case, or
-/// percent-encoded) so secrets are never logged or sent to third parties.
 fn is_redaction_terminator(b: Option<u8>) -> bool {
     match b {
         None => true,
@@ -8579,6 +8571,9 @@ fn decoded_has_unredacted_invitation(s: &str) -> bool {
     false
 }
 
+/// Redact any `invitation=` URL parameter secret values in `s` (raw, mixed-case,
+/// or percent-encoded) so secrets are never logged or sent to third parties.
+///
 /// Mirror of `atlas_rooms::text::redact_invitation_secrets` (kept inline so
 /// `crawler/Cargo.toml` and `Cargo.lock` do not move).
 fn redact_secrets(s: &str) -> String {
@@ -8681,9 +8676,13 @@ fn describe_llm(
 ) -> Result<Described> {
     let system = DESCRIBE_SYSTEM_PROMPT;
     // Bound input BEFORE redaction so a multi-page walk cannot hand megabytes of
-    // text to the redactor, leaving head-room for long redacted URLs before the
-    // final char-boundary cut to `LLM_TEXT_CHARS`.
-    let pre_bounded: String = text.chars().take(LLM_TEXT_CHARS + 2048).collect();
+    // text to the redactor. `MAX_HREF_INPUT_LEN` (2048) of extra headroom ensures
+    // a long invitation URL starting near `LLM_TEXT_CHARS` is redacted intact
+    // before the final char-boundary cut to `LLM_TEXT_CHARS`.
+    let pre_bounded: String = text
+        .chars()
+        .take(LLM_TEXT_CHARS + MAX_HREF_INPUT_LEN)
+        .collect();
     let redacted_text = redact_secrets(&pre_bounded);
     let truncated: String = redacted_text.chars().take(LLM_TEXT_CHARS).collect();
     let user = describe_user_text(&bare_locator(url), &truncated);
@@ -18424,6 +18423,10 @@ mod tests {
         );
         let decisions = fs::read_to_string(&decisions_path).unwrap();
         assert!(decisions.contains("expected 32"), "{decisions}");
+        assert!(
+            decisions.contains("already indexed as 3Qep4ijFMA2mW"),
+            "{decisions}"
+        );
         assert!(decisions.contains("not-suitable"), "{decisions}");
         assert!(
             !decisions.contains(owner_unlisted),
@@ -18520,10 +18523,19 @@ mod tests {
             2002,
         )
         .expect_err("unregistered contract with /?room= must fail transiently into quarantine");
+        assert!(
+            err.to_string().contains("unregistered contract"),
+            "unexpected error: {err:#}"
+        );
         assert!(usage.is_none());
         assert!(!is_gone_for_good(&err));
         assert!(defer_cause(&err).is_none());
         assert!(!is_deterministic_refusal(&err));
+        let decisions_after = fs::read_to_string(&decisions_path).unwrap();
+        assert!(
+            !decisions_after.contains(&format!("freenet:{ID}/?room=")),
+            "unregistered contract deferral must not record a permanent refusal: {decisions_after}"
+        );
 
         // 3. `/?room=` inside a `#fragment` on an ordinary SPA (`freenet:<ID>/#/chat/?room=...`)
         // is NOT a query parameter and must NOT be misclassified as a room query target.

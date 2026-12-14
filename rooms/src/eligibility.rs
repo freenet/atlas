@@ -210,6 +210,10 @@ pub fn inspect_for_crawler(owner: &VerifyingKey, state: &[u8]) -> (Decision, Opt
         "Room name: {}",
         redact_invitation_secrets(&desc.name)
     ));
+    let sanitize_then_redact = |raw: &str, cap: usize| -> Option<String> {
+        let clean = sanitize_line(raw, cap.saturating_add(128))?;
+        sanitize_line(&redact_invitation_secrets(&clean), cap)
+    };
     if let Some(desc_bytes) = cfg
         .display
         .description
@@ -217,14 +221,14 @@ pub fn inspect_for_crawler(owner: &VerifyingKey, state: &[u8]) -> (Decision, Opt
         .and_then(|d| d.public_bytes())
     {
         if let Ok(raw_desc) = std::str::from_utf8(desc_bytes) {
-            if let Some(clean_desc) = sanitize_line(&redact_invitation_secrets(raw_desc), 1_000) {
+            if let Some(clean_desc) = sanitize_then_redact(raw_desc, 1_000) {
                 lines.push(format!("Owner description: {clean_desc}"));
             }
         }
     }
     let msgs: Vec<String> = public_messages_from_state(state)
         .into_iter()
-        .filter_map(|m| sanitize_line(&redact_invitation_secrets(&m), 500))
+        .filter_map(|m| sanitize_then_redact(&m, 500))
         .collect();
     if !msgs.is_empty() {
         lines.push("Recent messages:".to_string());

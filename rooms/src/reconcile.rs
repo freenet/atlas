@@ -163,10 +163,20 @@ pub fn plan_with_promotion(
                 Some((canon, dupes)) => {
                     match next_entry_with_promotion(canon, desc, ch, promote_opt_in, now)? {
                         Some(e) => {
-                            notes.push(if e.title != canon.title {
-                                format!("rename {:?} -> {:?}", canon.title, e.title)
-                            } else {
-                                format!("update {:?}", e.title)
+                            let promoted =
+                                promote_opt_in && crate::entry::requires_listed_opt_in(canon);
+                            notes.push(match (e.title != canon.title, promoted) {
+                                (true, true) => format!(
+                                    "rename {:?} -> {:?} (promoted to curator-submitted)",
+                                    canon.title, e.title
+                                ),
+                                (true, false) => {
+                                    format!("rename {:?} -> {:?}", canon.title, e.title)
+                                }
+                                (false, true) => {
+                                    format!("promote {:?} to curator-submitted", e.title)
+                                }
+                                (false, false) => format!("update {:?}", e.title),
                             });
                             actions.push(Action::Update(Box::new(e)));
                         }

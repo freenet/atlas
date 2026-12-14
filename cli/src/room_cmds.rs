@@ -510,7 +510,6 @@ fn refuse_new_entry_flags_on_existing(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Resolve `(submitted, promote_opt_in)` and stamp `ext.sb = "o"` for `room-add`.
 ///
 /// `--require-listed` is strictly for minting a brand-new opt-in entry: running
@@ -597,6 +596,14 @@ pub async fn room_add(
     if existing.is_none() && mint.class.is_none() && !records.is_empty() {
         eprintln!(
             "note: no --landing classification given; this room will stay hidden while safe search is on (pass --landing general after reviewing it)"
+        );
+    } else if existing.is_some()
+        && records
+            .iter()
+            .any(|r| matches!(&r.body, atlas_common::RecordBody::Live(e) if e.class.is_none()))
+    {
+        eprintln!(
+            "note: this room has no classification and stays hidden while safe search is on (use `atlasctl update --subject <id> --cur-version <v> --landing general` after reviewing it)"
         );
     }
     // Printed so the curator can compare it with the room before it is published;

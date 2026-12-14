@@ -234,8 +234,7 @@ pub fn next_entry_with_promotion(
     if promote_opt_in {
         ext.remove(EXT_SUBMISSION_BASIS);
     }
-    let class = if !promote_opt_in && requires_listed_opt_in(current) && current.title != desc.name
-    {
+    let class = if requires_listed_opt_in(current) && current.title != desc.name {
         None
     } else {
         current.class.clone()
