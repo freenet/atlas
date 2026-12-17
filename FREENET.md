@@ -62,7 +62,7 @@ a launch flag in river#1131, so rooms that have not published that field yet
 remain unlisted unless curator-submitted). When `atlas-crawler` discovers a room
 link (`?room=<owner-key>` or `app:river/<owner-key>`), it checks the room with
 `atlasctl room-inspect`, safety-rates the room's public name, description, and up
-to 100 recent public messages (`invitation=` secrets redacted) at add time
+to 1,000 recent public messages (`invitation=` secrets redacted) at add time
 with the LLM, and publishes eligible general-audience rooms via
 `atlasctl room-add --require-listed --landing general` with an empty `snippet`
 (leaving the owner's description in room state and longitudinal summaries to
@@ -121,7 +121,7 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
   `[Room]` entry (both curator-submitted and opt-in) via
   `atlasctl room-inspect --include-indexed`:
   - Inspection uses a two-pass River edit/delete projection matching River's
-    default 100-message / 1,000-byte window. Snapshots that overflow those bounds
+    1,000-message / 1,000-byte inspection window. Snapshots that overflow those bounds
     are marked `truncated`: Phase 2 refuses to auto-index truncated snapshots and
     the monitor flags them for curator review rather than vouching links or
     auto-reclassifying.

@@ -232,10 +232,17 @@ pub(crate) struct PublicMessagesView {
 /// (`fast_hash(signature)`). Pass 2 applies same-author `ACTION_TYPE_EDIT` (1)
 /// and `ACTION_TYPE_DELETE` (2) in message order; cross-author edits/deletes
 /// are ignored, matching River's display logic.
+/// Maximum number of visible public messages retained from a room's
+/// `recent_messages` during crawler inspection.
+///
+/// Sized well above River's default `Configuration::max_recent_messages` (100)
+/// so owner-configured larger windows (such as River Lobby's 200) are read in
+/// full instead of failing closed as truncated; `crawler` already splits long
+/// snapshots into `LLM_TEXT_CHARS` chunks. Still capped as a memory and chunk
+/// safety bound against pathological room states.
+pub const MAX_MESSAGES_READ: usize = 1_000;
+
 pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
-    // Match River's default `Configuration::max_recent_messages` (100) so
-    // default-configured rooms never drop visible messages from safety checks.
-    const MAX_MESSAGES_READ: usize = 100;
     #[derive(Deserialize)]
     struct RecentMessagesOnly {
         #[serde(default)]
