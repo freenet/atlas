@@ -210,7 +210,7 @@ impl EntryEdits {
     }
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum Cmd {
     /// Generate the root and online signing keys.
     Keygen,
@@ -513,8 +513,27 @@ struct WebContainerMetadata {
     signature: Signature,
 }
 
+/// Exit code returned by `atlasctl room-refresh` when the sweep completed
+/// (pointer resolved, index verified, updates published) but one or more
+/// individual room reads failed.
+const EXIT_PARTIAL_ROOM_REFRESH: i32 = 2;
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Err(err) = run_cli().await {
+        if err
+            .downcast_ref::<room_cmds::PartialRoomRefreshError>()
+            .is_some()
+        {
+            eprintln!("Error: {err:#}");
+            std::process::exit(EXIT_PARTIAL_ROOM_REFRESH);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let dir = resolve_key_dir(&cli.key_dir);
     match &cli.cmd {
@@ -3895,5 +3914,38 @@ mod tests {
         assert_eq!(c.volatility, Volatility::new(Volatility::FEED));
         assert_eq!(c.classifier, 9);
         assert_eq!(c.classified_at, 42);
+    }
+
+    #[test]
+    fn cli_parses_room_inspect_include_indexed_and_room_add_expected_config_version() {
+        let insp = Cli::try_parse_from([
+            "atlasctl",
+            "room-inspect",
+            "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK",
+            "--include-indexed",
+        ])
+        .unwrap();
+        match insp.cmd {
+            Cmd::RoomInspect {
+                include_indexed, ..
+            } => assert!(include_indexed),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let add = Cli::try_parse_from([
+            "atlasctl",
+            "room-add",
+            "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK",
+            "--expected-config-version",
+            "7",
+        ])
+        .unwrap();
+        match add.cmd {
+            Cmd::RoomAdd {
+                expected_config_version,
+                ..
+            } => assert_eq!(expected_config_version, Some(7)),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
     }
 }

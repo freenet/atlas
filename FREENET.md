@@ -62,7 +62,7 @@ a launch flag in river#1131, so rooms that have not published that field yet
 remain unlisted unless curator-submitted). When `atlas-crawler` discovers a room
 link (`?room=<owner-key>` or `app:river/<owner-key>`), it checks the room with
 `atlasctl room-inspect`, safety-rates the room's public name, description, and up
-to 40 recent public messages (`invitation=` secrets redacted) once at add time
+to 100 recent public messages (`invitation=` secrets redacted) at add time
 with the LLM, and publishes eligible general-audience rooms via
 `atlasctl room-add --require-listed --landing general` with an empty `snippet`
 (leaving the owner's description in room state and longitudinal summaries to
@@ -70,14 +70,14 @@ with the LLM, and publishes eligible general-audience rooms via
 already-indexed rooms (so it cannot overwrite or delist a curator entry) and
 records `ext.sb = "o"`, so `room-refresh` delists opt-in rooms if
 `public_admission` is later cleared (`listed == None`) as well as when
-`listed == false` or the room goes private, and clears their one-time safety
-classification if the owner renames the room (hiding it under safe search until
-re-classified). A curator running `atlasctl room-add <owner-key>` without
+`listed == false` or the room goes private, and clears their classification if the owner renames the room (hiding it under
+safe search until the monitor re-verifies and reclassifies it as `feed`). A curator running `atlasctl room-add <owner-key>` without
 `--require-listed` promotes an opt-in room to curator-submitted. Rooms that are
 not yet `listed == true` stay out of `crawler-seen.txt` initially and retry
 across up to 12 quarantine backoff cycles (about 170 days) before retiring to
 `crawler-seen.txt`; once indexed or retired, a later delist-and-relist requires
-`atlas-crawler --forget` or `atlasctl room-add`. A refresh also delists any room
+`atlas-crawler --forget` or `atlasctl room-add` (or waiting out the 30-day
+refusal cooldown for monitor-delisted rooms). A refresh also delists any room
 whose owner-signed configuration this reader cannot parse (fail closed), ignores
 a read older than any listing for that owner (equal is not stale), and on an
 unreadable room only marks the entry `unreachable`, and only once it has gone
@@ -109,9 +109,11 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
   always delists; for crawler-added opt-in rooms (`--require-listed`,
   `ext.sb = "o"`), `listed == None` also delists on `room-refresh`. The golden
   fixtures fail if the field name changes.
-- **Scheduled `room-refresh` and ongoing room monitoring.** All `atlas-crawler`
+- **Scheduled `room-refresh` and ongoing room monitoring.** `atlas-crawler` state
   writer modes share an exclusive state lock (`crawler.lock`) in the state
-  directory. Normal/daemon `atlas-crawler` passes (unless `--no-room-monitor` is
+  directory (the daemon acquires it per pass and releases it while sleeping so
+  `--recheck` can run between passes; `--not-general-tombstone` only writes to
+  the index). Normal/daemon `atlas-crawler` passes (unless `--no-room-monitor` is
   passed, defaulting `--room-monitor-interval` to 3600s) and standalone
   `atlas-crawler --room-monitor` (defaulting `--room-monitor-interval` to 0s and
   also refusing to run while `atlas-crawler.service` is active) run
@@ -135,8 +137,9 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
     subject/version precondition checks and live-index tombstone verification)
     and placed under a timed refusal cooldown (default 30 days, stored in
     `crawler-room-monitor.txt` rather than permanent `crawler-seen.txt`; a
-    curator can still override with `atlasctl room-add` or
-    `atlas-crawler --forget`), capped at `--room-monitor-max-removals` per pass
+    curator can still override with `atlas-crawler --forget` once room content
+    changes, or publish as non-general via `atlasctl room-add --landing
+    not-general`), capped at `--room-monitor-max-removals` per pass
     (default `max(1, 20% of indexed rooms)`) so excess failures are flagged once
     per snapshot for curator review rather than triggering a mass wipe. Rooms
     already published as non-general are flagged once per version for curator

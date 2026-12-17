@@ -7,7 +7,8 @@ use atlas_common::{
     Kind, Locator, RecordBody, SignedRecord, Tombstone, Verification, VerifyStatus, Volatility,
 };
 use atlas_rooms::eligibility::{
-    evaluate, owner_b58, owner_of_locator, parse_owner, room_locator, Decision, Exclusion,
+    evaluate, inspect_for_crawler_with_submission, owner_b58, owner_of_locator, parse_owner,
+    room_locator, Decision, Exclusion,
 };
 use atlas_rooms::entry::{
     next_entry, snippet_source, stored_config_version, Characterization, TextSource, ROOM_KIND,
@@ -2464,4 +2465,261 @@ fn inspect_marks_incomplete_shapes_truncated_and_handles_redaction_and_edge_case
         snap_u.expect("unknown ct").truncated,
         "unknown content_type must fail closed as truncated"
     );
+}
+
+#[test]
+fn public_messages_two_pass_fail_closed_edge_cases_and_long_secret_redaction() {
+    use ciborium::Value;
+    let sk = key();
+    let vk = sk.verifying_key();
+    let cbor = |v: &Value| {
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(v, &mut out).unwrap();
+        out
+    };
+    let fast_hash = |sig: &[u8]| -> i64 {
+        let mut hash: i64 = 0;
+        for &byte in sig {
+            hash = hash.wrapping_mul(31).wrapping_add(byte as i64);
+        }
+        hash
+    };
+    let mut cfg_short = cfg(1, Pm::Public, public_text("Edge Room"), None);
+    cfg_short.public_admission = Some(Policy { listed: true });
+    let mut signed = Vec::new();
+    ciborium::ser::into_writer(&cfg_short, &mut signed).unwrap();
+    let sig = sk.sign(&signed);
+    let sig_bytes: Vec<Value> = sig
+        .to_bytes()
+        .iter()
+        .map(|&b| Value::Integer(b.into()))
+        .collect();
+    let cfg_val: Value = ciborium::de::from_reader(signed.as_slice()).unwrap();
+    let auth_cfg = Value::Map(vec![
+        (Value::Text("configuration".into()), cfg_val),
+        (Value::Text("signature".into()), Value::Array(sig_bytes)),
+    ]);
+    let make_state_with_rm = |rm_opt: Option<Value>| {
+        let mut fields = vec![(Value::Text("configuration".into()), auth_cfg.clone())];
+        if let Some(rm) = rm_opt {
+            fields.push((Value::Text("recent_messages".into()), rm));
+        }
+        cbor(&Value::Map(fields))
+    };
+    let pub_msg = |author: Option<i64>, sig_val: Value, ct: u32, data: Vec<u8>| -> Value {
+        let mut msg_fields = vec![(
+            Value::Text("content".into()),
+            Value::Map(vec![(
+                Value::Text("Public".into()),
+                Value::Map(vec![
+                    (
+                        Value::Text("content_type".into()),
+                        Value::Integer(ct.into()),
+                    ),
+                    (Value::Text("data".into()), Value::Bytes(data)),
+                ]),
+            )]),
+        )];
+        if let Some(a) = author {
+            msg_fields.push((Value::Text("author".into()), Value::Integer(a.into())));
+        }
+        Value::Map(vec![
+            (Value::Text("message".into()), Value::Map(msg_fields)),
+            (Value::Text("signature".into()), sig_val),
+        ])
+    };
+    let text_cbor = |t: &str| {
+        cbor(&Value::Map(vec![(
+            Value::Text("text".into()),
+            Value::Text(t.into()),
+        )]))
+    };
+
+    // 1. recent_messages absent or Null -> truncated == false, empty messages.
+    for rm in [None, Some(Value::Null)] {
+        let (_, snap) = inspect_for_crawler_with_submission(&vk, &make_state_with_rm(rm), false);
+        let snap = snap.expect("absent/null recent_messages");
+        assert!(!snap.truncated);
+        assert!(snap.messages.is_empty());
+    }
+
+    // 2. Private content inside recent_messages -> truncated == true.
+    let priv_msg = Value::Map(vec![
+        (
+            Value::Text("message".into()),
+            Value::Map(vec![(
+                Value::Text("content".into()),
+                Value::Map(vec![(
+                    Value::Text("Private".into()),
+                    Value::Map(vec![(
+                        Value::Text("ciphertext".into()),
+                        Value::Bytes(vec![1]),
+                    )]),
+                )]),
+            )]),
+        ),
+        (
+            Value::Text("signature".into()),
+            Value::Bytes(b"priv-sig".to_vec()),
+        ),
+    ]);
+    let (_, snap_priv) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state_with_rm(Some(Value::Map(vec![(
+            Value::Text("messages".into()),
+            Value::Array(vec![priv_msg]),
+        )]))),
+        false,
+    );
+    assert!(snap_priv.unwrap().truncated);
+
+    // 3. Malformed ACTION_TYPE_EDIT payload, missing target, unknown action_type -> truncated == true.
+    let bad_edit = cbor(&Value::Map(vec![
+        (Value::Text("action_type".into()), Value::Integer(1.into())),
+        (Value::Text("target".into()), Value::Integer(1.into())),
+        (
+            Value::Text("payload".into()),
+            Value::Bytes(b"not-cbor".to_vec()),
+        ),
+    ]));
+    let missing_target = cbor(&Value::Map(vec![(
+        Value::Text("action_type".into()),
+        Value::Integer(2.into()),
+    )]));
+    let unknown_action = cbor(&Value::Map(vec![(
+        Value::Text("action_type".into()),
+        Value::Integer(99.into()),
+    )]));
+    for (label, bytes) in [
+        ("bad_edit", bad_edit),
+        ("missing_target", missing_target),
+        ("unknown_action", unknown_action),
+    ] {
+        let (_, snap) = inspect_for_crawler_with_submission(
+            &vk,
+            &make_state_with_rm(Some(Value::Map(vec![(
+                Value::Text("messages".into()),
+                Value::Array(vec![pub_msg(
+                    Some(1),
+                    Value::Bytes(label.as_bytes().to_vec()),
+                    2,
+                    bytes,
+                )]),
+            )]))),
+            false,
+        );
+        assert!(snap.unwrap().truncated, "{label} must set truncated=true");
+    }
+
+    // 4. ACTION_TYPE_REMOVE_REACTION (4) does NOT set truncated == true.
+    let rem_react = cbor(&Value::Map(vec![
+        (Value::Text("action_type".into()), Value::Integer(4.into())),
+        (Value::Text("target".into()), Value::Integer(123.into())),
+    ]));
+    let (_, snap_rr) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state_with_rm(Some(Value::Map(vec![(
+            Value::Text("messages".into()),
+            Value::Array(vec![pub_msg(
+                Some(1),
+                Value::Bytes(b"rr-sig".to_vec()),
+                2,
+                rem_react,
+            )]),
+        )]))),
+        false,
+    );
+    assert!(!snap_rr.unwrap().truncated);
+
+    // 5. Same-author edit and delete on CONTENT_TYPE_REPLY (3) without leaking target_content_preview.
+    let reply_sig = b"reply-sig".to_vec();
+    let reply_id = fast_hash(&reply_sig);
+    let reply_cbor = cbor(&Value::Map(vec![
+        (Value::Text("text".into()), Value::Text("reply body".into())),
+        (
+            Value::Text("target_message_id".into()),
+            Value::Integer(999.into()),
+        ),
+        (
+            Value::Text("target_content_preview".into()),
+            Value::Text("SHOULD_NOT_LEAK_PREVIEW".into()),
+        ),
+    ]));
+    let edit_reply = cbor(&Value::Map(vec![
+        (Value::Text("action_type".into()), Value::Integer(1.into())),
+        (
+            Value::Text("target".into()),
+            Value::Integer(reply_id.into()),
+        ),
+        (
+            Value::Text("payload".into()),
+            Value::Bytes(cbor(&Value::Map(vec![(
+                Value::Text("new_text".into()),
+                Value::Text("edited reply".into()),
+            )]))),
+        ),
+    ]));
+    let (_, snap_rep) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state_with_rm(Some(Value::Map(vec![(
+            Value::Text("messages".into()),
+            Value::Array(vec![
+                pub_msg(
+                    Some(5),
+                    Value::Bytes(reply_sig.clone()),
+                    3,
+                    reply_cbor.clone(),
+                ),
+                pub_msg(Some(5), Value::Bytes(b"ed-rep".to_vec()), 2, edit_reply),
+            ]),
+        )]))),
+        false,
+    );
+    let snap_rep = snap_rep.unwrap();
+    assert!(!snap_rep.truncated);
+    assert_eq!(snap_rep.messages, vec!["edited reply"]);
+    assert!(!snap_rep.text.contains("SHOULD_NOT_LEAK_PREVIEW"));
+
+    let del_reply = cbor(&Value::Map(vec![
+        (Value::Text("action_type".into()), Value::Integer(2.into())),
+        (
+            Value::Text("target".into()),
+            Value::Integer(reply_id.into()),
+        ),
+    ]));
+    let (_, snap_del_rep) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state_with_rm(Some(Value::Map(vec![(
+            Value::Text("messages".into()),
+            Value::Array(vec![
+                pub_msg(Some(5), Value::Bytes(reply_sig), 3, reply_cbor),
+                pub_msg(Some(5), Value::Bytes(b"del-rep".to_vec()), 2, del_reply),
+            ]),
+        )]))),
+        false,
+    );
+    assert!(snap_del_rep.unwrap().messages.is_empty());
+
+    // 6. Invitation secret inside a >1000-byte message: redacted AND truncated == true.
+    let long_secret = format!(
+        "join ?invitation=TOP_SECRET_INVITE_999 {}",
+        "x".repeat(1_050)
+    );
+    let (_, snap_long_sec) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state_with_rm(Some(Value::Map(vec![(
+            Value::Text("messages".into()),
+            Value::Array(vec![pub_msg(
+                Some(1),
+                Value::Bytes(b"long-sec".to_vec()),
+                1,
+                text_cbor(&long_secret),
+            )]),
+        )]))),
+        false,
+    );
+    let snap_long_sec = snap_long_sec.unwrap();
+    assert!(snap_long_sec.truncated);
+    assert!(!snap_long_sec.text.contains("TOP_SECRET_INVITE_999"));
+    assert!(snap_long_sec.text.contains("[REDACTED]"));
 }

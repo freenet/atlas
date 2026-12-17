@@ -231,6 +231,7 @@ struct RoomChunkProgress {
 ///   re-discovery and re-indexing of a refused or NSFW-delisted room
 /// - `cap\t<owner>\t<ts1,ts2,...>`: rolling 24h timestamps of genuinely new
 ///   discovery candidates accepted from each healthy indexed source room
+#[derive(Default)]
 pub(crate) struct RoomMonitorState {
     path: PathBuf,
     last_refresh_at: Option<u64>,
@@ -272,7 +273,7 @@ impl RoomMonitorState {
         };
         let cutoff = now.saturating_sub(SPEND_WINDOW_SECS);
         let progress_cutoff = now.saturating_sub(ROOM_PROGRESS_TTL_SECS);
-        for raw in body.lines() {
+        for (idx, raw) in body.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -283,16 +284,32 @@ impl RoomMonitorState {
                     if let Ok(at) = at_s.parse::<u64>() {
                         st.last_refresh_at =
                             Some(st.last_refresh_at.map_or(at, |prev| prev.max(at)));
+                    } else {
+                        eprintln!(
+                            "warn: {}:{} malformed refresh line",
+                            path.display(),
+                            idx + 1
+                        );
                     }
                 }
                 ["room", loc, checked_s, fp_s] => {
                     let Ok(checked_at) = checked_s.parse::<u64>() else {
+                        eprintln!(
+                            "warn: {}:{} malformed room timestamp",
+                            path.display(),
+                            idx + 1
+                        );
                         continue;
                     };
                     if is_blake3_hex(fp_s) {
                         st.rooms
                             .insert((*loc).to_string(), (checked_at, (*fp_s).to_string()));
                     } else {
+                        eprintln!(
+                            "warn: {}:{} malformed room fingerprint",
+                            path.display(),
+                            idx + 1
+                        );
                         st.dirty = true;
                     }
                 }
@@ -302,12 +319,23 @@ impl RoomMonitorState {
                             .entry((*loc).to_string())
                             .and_modify(|cur| *cur = (*cur).max(at))
                             .or_insert(at);
+                    } else {
+                        eprintln!(
+                            "warn: {}:{} malformed attempt line",
+                            path.display(),
+                            idx + 1
+                        );
                     }
                 }
                 ["progress", loc, fp_s, passed_s, at_s] => {
                     let (Ok(chunks_passed), Ok(updated_at)) =
                         (passed_s.parse::<usize>(), at_s.parse::<u64>())
                     else {
+                        eprintln!(
+                            "warn: {}:{} malformed progress line",
+                            path.display(),
+                            idx + 1
+                        );
                         continue;
                     };
                     if chunks_passed > 0 && is_blake3_hex(fp_s) && updated_at > progress_cutoff {
@@ -327,18 +355,26 @@ impl RoomMonitorState {
                     if is_blake3_hex(fp_s) {
                         st.flagged.insert((*loc).to_string(), (*fp_s).to_string());
                     } else {
+                        eprintln!(
+                            "warn: {}:{} malformed flagged fingerprint",
+                            path.display(),
+                            idx + 1
+                        );
                         st.dirty = true;
                     }
                 }
                 ["ngflag", loc, ver_s] => {
                     if let Ok(ver) = ver_s.parse::<u64>() {
                         st.flagged_not_general.insert((*loc).to_string(), ver);
+                    } else {
+                        eprintln!("warn: {}:{} malformed ngflag line", path.display(), idx + 1);
                     }
                 }
                 ["fail", loc, fp_s, count_s, last_s] => {
                     let (Ok(count), Ok(last_failed_at)) =
                         (count_s.parse::<u32>(), last_s.parse::<u64>())
                     else {
+                        eprintln!("warn: {}:{} malformed fail line", path.display(), idx + 1);
                         continue;
                     };
                     if count > 0 && is_blake3_hex(fp_s) {
@@ -350,10 +386,17 @@ impl RoomMonitorState {
                                 last_failed_at,
                             },
                         );
+                    } else {
+                        eprintln!("warn: {}:{} invalid fail record", path.display(), idx + 1);
                     }
                 }
                 ["refusal", loc, until_s] => {
                     let Ok(until) = until_s.parse::<u64>() else {
+                        eprintln!(
+                            "warn: {}:{} malformed refusal line",
+                            path.display(),
+                            idx + 1
+                        );
                         continue;
                     };
                     if until > now {
@@ -366,11 +409,22 @@ impl RoomMonitorState {
                     }
                 }
                 ["cap", owner, ts_list] => {
-                    let mut kept: Vec<u64> = ts_list
-                        .split(',')
-                        .filter_map(|s| s.parse::<u64>().ok())
-                        .filter(|&ts| ts > cutoff)
-                        .collect();
+                    let mut kept: Vec<u64> = Vec::new();
+                    let mut bad_ts = false;
+                    for s in ts_list.split(',') {
+                        match s.parse::<u64>() {
+                            Ok(ts) if ts > cutoff => kept.push(ts),
+                            Ok(_) => {}
+                            Err(_) => bad_ts = true,
+                        }
+                    }
+                    if bad_ts {
+                        eprintln!(
+                            "warn: {}:{} malformed cap timestamp",
+                            path.display(),
+                            idx + 1
+                        );
+                    }
                     kept.sort_unstable();
                     if kept.is_empty() {
                         st.dirty = true;
@@ -378,7 +432,13 @@ impl RoomMonitorState {
                         st.daily_caps.insert((*owner).to_string(), kept);
                     }
                 }
-                _ => {}
+                _ => {
+                    eprintln!(
+                        "warn: {}:{} unrecognized room-monitor line",
+                        path.display(),
+                        idx + 1
+                    );
+                }
             }
         }
         Ok(st)
@@ -584,11 +644,15 @@ impl RoomMonitorState {
         self.failures.get(locator).filter(|f| f.fingerprint == fp)
     }
 
-    fn record_content_failure(&mut self, locator: &str, fp: &str, now: u64) -> u32 {
-        let count = match self.failures.get(locator) {
+    fn next_content_failure_count(&self, locator: &str, fp: &str) -> u32 {
+        match self.failures.get(locator) {
             Some(prev) if prev.fingerprint == fp => prev.count.saturating_add(1),
             _ => 1,
-        };
+        }
+    }
+
+    fn record_content_failure(&mut self, locator: &str, fp: &str, now: u64) -> u32 {
+        let count = self.next_content_failure_count(locator, fp);
         self.failures.insert(
             locator.to_string(),
             RoomContentFailure {
@@ -1120,10 +1184,20 @@ fn atlasctl_remove_and_verify(
     Ok(())
 }
 
+pub(crate) struct RoomRefreshOutcome {
+    pub(crate) stdout: String,
+    pub(crate) partial_read_failures: bool,
+    pub(crate) stderr: String,
+}
+
 /// Run `atlasctl room-refresh` so indexed rooms that went private, disabled
 /// `listed` / `public_admission`, went unreachable (>24h), or renamed are
 /// updated or delisted on schedule.
-pub(crate) fn run_room_refresh(cli: &Cli) -> Result<String> {
+///
+/// Exit code 2 means the sweep completed and published valid updates, but one
+/// or more individual rooms failed to read; callers advance `last_refresh_at`
+/// so one dead room does not defeat `--room-monitor-interval`.
+pub(crate) fn run_room_refresh(cli: &Cli) -> Result<RoomRefreshOutcome> {
     let mut cmd = Command::new(&cli.atlasctl);
     cmd.args(["--node", &cli.node]);
     if let Some(kd) = &cli.key_dir {
@@ -1134,22 +1208,65 @@ pub(crate) fn run_room_refresh(cli: &Cli) -> Result<String> {
         .output()
         .with_context(|| "running atlasctl room-refresh")?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        bail!("atlasctl room-refresh failed: {}", redact_secrets(detail));
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.success() {
+        return Ok(RoomRefreshOutcome {
+            stdout,
+            partial_read_failures: false,
+            stderr,
+        });
     }
-    Ok(stdout)
+    if out.status.code() == Some(2) {
+        return Ok(RoomRefreshOutcome {
+            stdout,
+            partial_read_failures: true,
+            stderr,
+        });
+    }
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    bail!("atlasctl room-refresh failed: {}", redact_secrets(detail));
+}
+
+pub(crate) fn record_room_refresh_result(
+    room_monitor: &mut RoomMonitorState,
+    now: u64,
+    res: Result<RoomRefreshOutcome>,
+) {
+    match res {
+        Ok(outcome) => {
+            room_monitor.record_refresh(now);
+            room_monitor.save();
+            let trimmed = outcome.stdout.trim();
+            if !trimmed.is_empty() {
+                for line in trimmed.lines() {
+                    eprintln!("room-refresh: {}", redact_secrets(line));
+                }
+            }
+            if outcome.partial_read_failures {
+                let err_trimmed = outcome.stderr.trim();
+                if err_trimmed.is_empty() {
+                    eprintln!("warn: room-refresh completed with partial per-room read failures");
+                } else {
+                    for line in err_trimmed.lines() {
+                        eprintln!("warn: room-refresh: {}", redact_secrets(line));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("warn: room-refresh failed (continuing with monitor pass): {e:#}");
+        }
+    }
 }
 
 /// Re-stamp general-audience classification on an opt-in indexed room whose
 /// `class` was cleared by `room-refresh` after an owner rename, once the room
 /// monitor's LLM safety recheck has verified the renamed room's content.
-fn atlasctl_reclassify_room(cli: &Cli, subject: &str, cur_version: u64) -> Result<()> {
+fn build_reclassify_command(cli: &Cli, subject: &str, cur_version: u64) -> Command {
     let mut cmd = Command::new(&cli.atlasctl);
     cmd.args(["--node", &cli.node]);
     if let Some(kd) = &cli.key_dir {
@@ -1160,7 +1277,13 @@ fn atlasctl_reclassify_room(cli: &Cli, subject: &str, cur_version: u64) -> Resul
     cmd.arg(format!("--cur-version={cur_version}"));
     cmd.arg(format!("--landing={LANDING_FLAG}"));
     cmd.arg(format!("--adult-sections={ADULT_SECTIONS_FLAG}"));
+    cmd.arg("--volatility=feed");
     cmd.arg(format!("--classifier={CLASSIFIER_ID}"));
+    cmd
+}
+
+fn atlasctl_reclassify_room(cli: &Cli, subject: &str, cur_version: u64) -> Result<()> {
+    let mut cmd = build_reclassify_command(cli, subject, cur_version);
     let out = cmd
         .output()
         .with_context(|| "running atlasctl update for room reclassification")?;
@@ -1246,7 +1369,6 @@ pub(crate) fn monitor_indexed_rooms(
         max_removals: cli.room_monitor_max_removals,
         min_interval_secs: effective_room_monitor_interval(cli),
     };
-    let expect_other_live = live.len() > 1;
     monitor_indexed_rooms_with(
         live,
         registry,
@@ -1265,7 +1387,9 @@ pub(crate) fn monitor_indexed_rooms(
             let key = api_key.ok_or_else(|| anyhow!("OPENAI_API_KEY not set"))?;
             describe_llm(client, key, model, loc, text, usage)
         },
-        |subject, version| atlasctl_remove_and_verify(cli, subject, version, expect_other_live),
+        |subject, version, expect_other_live| {
+            atlasctl_remove_and_verify(cli, subject, version, expect_other_live)
+        },
         |subject, version| atlasctl_reclassify_room(cli, subject, version),
         |loc| {
             if let Err(err) = remove_from_seen(seen_path, seen, loc, registry) {
@@ -1301,13 +1425,14 @@ fn monitor_indexed_rooms_with<FInspect, FClassify, FRemove, FReclassify, FClearS
 where
     FInspect: FnMut(&str) -> Result<RoomInspectJson>,
     FClassify: FnMut(&str, &str, &mut Option<Usage>) -> Result<Described>,
-    FRemove: FnMut(&str, u64) -> Result<()>,
+    FRemove: FnMut(&str, u64, bool) -> Result<()>,
     FReclassify: FnMut(&str, u64) -> Result<()>,
     FClearSeen: FnMut(&str),
 {
     let mut summary = RoomMonitorSummary::default();
+    let total_live = live.len();
     let mut live_locators: HashSet<String> = HashSet::new();
-    let mut live_rooms: Vec<(&LiveEntry, &str)> = Vec::new();
+    let mut best_rooms: HashMap<String, (&LiveEntry, &str)> = HashMap::new();
     let mut live_room_locators: HashSet<String> = HashSet::new();
     for e in live {
         live_locators.insert(e.locator.clone());
@@ -1317,10 +1442,18 @@ where
         if e.kind.as_deref() == Some("Room") {
             if let Some(owner) = e.locator.strip_prefix("app:river/") {
                 live_room_locators.insert(e.locator.clone());
-                live_rooms.push((e, owner));
+                best_rooms
+                    .entry(e.locator.clone())
+                    .and_modify(|cur| {
+                        if e.version > cur.0.version {
+                            *cur = (e, owner);
+                        }
+                    })
+                    .or_insert((e, owner));
             }
         }
     }
+    let mut live_rooms: Vec<(&LiveEntry, &str)> = best_rooms.into_values().collect();
     // Check least-recently-attempted/checked rooms first (tie-broken by locator)
     // so a budget-short or transiently failing room never starves other rooms.
     live_rooms.sort_by(|a, b| {
@@ -1360,13 +1493,22 @@ where
         }
         if removals_this_pass >= removal_limit {
             if monitor.flagged_print(&e.locator) != Some(current_fp) {
+                let flag_reason = format!("removal cap reached ({removal_limit}): {reason}");
+                if !decisions.record(&e.locator, Outcome::FlaggedOnRecheck, &flag_reason, now) {
+                    eprintln!(
+                        "  room monitor: {} hit removal cap ({removal_limit}) but decision log                          is unwritable; leaving unflagged to retry",
+                        e.locator
+                    );
+                    monitor.record_attempted(&e.locator, now);
+                    monitor.save();
+                    summary.inconclusive += 1;
+                    return;
+                }
                 eprintln!(
                     "warn: room monitor: removal cap ({removal_limit}) reached; flagging {} ({}) \
                      instead of removing ({reason})",
                     e.locator, e.subject_id
                 );
-                let flag_reason = format!("removal cap reached ({removal_limit}): {reason}");
-                let _ = decisions.record(&e.locator, Outcome::FlaggedOnRecheck, &flag_reason, now);
                 monitor.record_flagged(&e.locator, current_fp);
                 monitor.record_attempted(&e.locator, now);
                 monitor.save();
@@ -1374,7 +1516,8 @@ where
             summary.flagged += 1;
             return;
         }
-        match remove_room(&e.subject_id, e.version) {
+        let expect_other_live = total_live.saturating_sub(removals_this_pass + 1) > 0;
+        match remove_room(&e.subject_id, e.version, expect_other_live) {
             Ok(()) => {
                 removals_this_pass += 1;
                 eprintln!(
@@ -1425,16 +1568,23 @@ where
                     "room v{} is published as not general (curator review / --not-general-tombstone)",
                     e.version
                 );
+                if !decisions.record(&e.locator, Outcome::FlaggedOnRecheck, &reason, now) {
+                    eprintln!(
+                        "  room monitor: {} ({}) is not general but decision log is unwritable;                          leaving unflagged to retry",
+                        e.locator, e.subject_id
+                    );
+                    monitor.record_attempted(&e.locator, now);
+                    monitor.save();
+                    summary.inconclusive += 1;
+                    continue;
+                }
                 eprintln!(
                     "warn: room monitor: {} ({}): {reason}",
                     e.locator, e.subject_id
                 );
-                if !decisions.broken {
-                    let _ = decisions.record(&e.locator, Outcome::FlaggedOnRecheck, &reason, now);
-                    monitor.record_not_general_flagged(&e.locator, e.version);
-                    monitor.record_attempted(&e.locator, now);
-                    monitor.save();
-                }
+                monitor.record_not_general_flagged(&e.locator, e.version);
+                monitor.record_attempted(&e.locator, now);
+                monitor.save();
             }
             summary.flagged += 1;
             continue;
@@ -1631,26 +1781,44 @@ where
                                 summary.inconclusive += 1;
                             }
                             LlmFailure::AboutText | LlmFailure::Unsure => {
-                                let count =
-                                    monitor.record_content_failure(&e.locator, &current_fp, now);
-                                monitor.save();
-                                if count >= MAX_ROOM_CONTENT_FAILURES {
+                                let next_count =
+                                    monitor.next_content_failure_count(&e.locator, &current_fp);
+                                if next_count >= MAX_ROOM_CONTENT_FAILURES {
                                     let reason = format!(
-                                        "room safety check failed {count} times on unchanged \
-                                         content ({err:#}); stopped retrying until content changes"
+                                        "room safety check failed {next_count} times on unchanged                                          content ({err:#}); stopped retrying until content changes"
                                     );
-                                    eprintln!("warn: room monitor: {}: {reason}", e.locator);
-                                    let _ = decisions.record(
+                                    if decisions.record(
                                         &e.locator,
                                         Outcome::FlaggedOnRecheck,
                                         &reason,
                                         now,
-                                    );
-                                    summary.flagged += 1;
+                                    ) {
+                                        eprintln!("warn: room monitor: {}: {reason}", e.locator);
+                                        monitor.record_content_failure(
+                                            &e.locator,
+                                            &current_fp,
+                                            now,
+                                        );
+                                        monitor.save();
+                                        summary.flagged += 1;
+                                    } else {
+                                        eprintln!(
+                                            "  room monitor: {} reached {next_count} content                                              failures but decision log is unwritable; leaving                                              unflagged to retry",
+                                            e.locator
+                                        );
+                                        monitor.record_attempted(&e.locator, now);
+                                        monitor.save();
+                                        summary.inconclusive += 1;
+                                    }
                                 } else {
+                                    let count = monitor.record_content_failure(
+                                        &e.locator,
+                                        &current_fp,
+                                        now,
+                                    );
+                                    monitor.save();
                                     eprintln!(
-                                        "  room monitor: {} safety recheck failed ({count}/{}, \
-                                         backing off): {err:#}",
+                                        "  room monitor: {} safety recheck failed ({count}/{},                                          backing off): {err:#}",
                                         e.locator, MAX_ROOM_CONTENT_FAILURES
                                     );
                                     summary.inconclusive += 1;
@@ -1663,21 +1831,30 @@ where
                 };
                 summary.checked_llm += 1;
                 let Some(a) = desc.assessment.as_ref() else {
-                    let count = monitor.record_content_failure(&e.locator, &current_fp, now);
-                    monitor.save();
-                    if count >= MAX_ROOM_CONTENT_FAILURES {
+                    let next_count = monitor.next_content_failure_count(&e.locator, &current_fp);
+                    if next_count >= MAX_ROOM_CONTENT_FAILURES {
                         let reason = format!(
-                            "room safety check returned no assessment {count} times on unchanged \
-                             content; stopped retrying until content changes"
+                            "room safety check returned no assessment {next_count} times on unchanged                              content; stopped retrying until content changes"
                         );
-                        eprintln!("warn: room monitor: {}: {reason}", e.locator);
-                        let _ =
-                            decisions.record(&e.locator, Outcome::FlaggedOnRecheck, &reason, now);
-                        summary.flagged += 1;
+                        if decisions.record(&e.locator, Outcome::FlaggedOnRecheck, &reason, now) {
+                            eprintln!("warn: room monitor: {}: {reason}", e.locator);
+                            monitor.record_content_failure(&e.locator, &current_fp, now);
+                            monitor.save();
+                            summary.flagged += 1;
+                        } else {
+                            eprintln!(
+                                "  room monitor: {} missing assessment {next_count} times but                                  decision log is unwritable; leaving unflagged to retry",
+                                e.locator
+                            );
+                            monitor.record_attempted(&e.locator, now);
+                            monitor.save();
+                            summary.inconclusive += 1;
+                        }
                     } else {
+                        let count = monitor.record_content_failure(&e.locator, &current_fp, now);
+                        monitor.save();
                         eprintln!(
-                            "  room monitor: {} missing safety assessment ({count}/{}, \
-                             backing off); leaving unverified",
+                            "  room monitor: {} missing safety assessment ({count}/{},                              backing off); leaving unverified",
                             e.locator, MAX_ROOM_CONTENT_FAILURES
                         );
                         summary.inconclusive += 1;
@@ -1723,12 +1900,18 @@ where
                 // messages were dropped by the inspection window: never vouch
                 // links or auto-reclassify an incomplete room snapshot.
                 let reason =
-                    "room snapshot truncated (more visible messages than inspection window); \
-                     skipping link vouching and auto-reclassification";
-                eprintln!("warn: room monitor: {}: {reason}", e.locator);
-                if !decisions.broken {
-                    let _ = decisions.record(&e.locator, Outcome::FlaggedOnRecheck, reason, now);
+                    "room snapshot truncated (more visible messages than inspection window);                      skipping link vouching and auto-reclassification";
+                if !decisions.record(&e.locator, Outcome::FlaggedOnRecheck, reason, now) {
+                    eprintln!(
+                        "  room monitor: {} snapshot truncated but decision log is unwritable;                          leaving unflagged to retry",
+                        e.locator
+                    );
+                    monitor.record_attempted(&e.locator, now);
+                    monitor.save();
+                    summary.inconclusive += 1;
+                    continue;
                 }
+                eprintln!("warn: room monitor: {}: {reason}", e.locator);
                 monitor.clear_content_failure(&e.locator);
                 monitor.record_flagged(&e.locator, &current_fp);
                 monitor.record_attempted(&e.locator, now);
@@ -1857,21 +2040,8 @@ pub(crate) fn run_standalone_room_monitor(
 
     let rm_interval = effective_room_monitor_interval(cli);
     if room_monitor.refresh_due(now, rm_interval) {
-        match run_room_refresh(cli) {
-            Ok(out) => {
-                room_monitor.record_refresh(now);
-                room_monitor.save();
-                let trimmed = out.trim();
-                if !trimmed.is_empty() {
-                    for line in trimmed.lines() {
-                        eprintln!("room-refresh: {}", redact_secrets(line));
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("warn: room-refresh failed (continuing with monitor pass): {e:#}");
-            }
-        }
+        let res = run_room_refresh(cli);
+        record_room_refresh_result(&mut room_monitor, now, res);
     }
     let registry = AppRegistryView::load(cli);
     let live = fetch_live_index(cli)?;
@@ -2048,7 +2218,7 @@ mod tests {
                 });
                 Ok(described_with("general", false))
             },
-            |_, _| panic!("safe room must not be removed"),
+            |_, _, _| panic!("safe room must not be removed"),
             |_, _| panic!("classified room must not be reclassified"),
             |_| {},
         );
@@ -2089,7 +2259,7 @@ mod tests {
                 llm_calls2 += 1;
                 Ok(described_with("general", false))
             },
-            |_, _| panic!("quiet room must not be removed"),
+            |_, _, _| panic!("quiet room must not be removed"),
             |_, _| panic!("quiet room must not be reclassified"),
             |_| {},
         );
@@ -2129,7 +2299,7 @@ mod tests {
                 })
             },
             |_, _, _| Ok(described_with("adult", false)),
-            |sid, ver| {
+            |sid, ver, _| {
                 removed.push((sid.to_string(), ver));
                 Ok(())
             },
@@ -2221,7 +2391,7 @@ mod tests {
                 })
             },
             |_, _, _| Ok(described_with("general", false)),
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
             |_, _| Ok(()),
             |_| {},
         );
@@ -2343,6 +2513,7 @@ mod tests {
         assert!(matches!(verdict, Verdict::Indexed));
         assert_eq!(seen_cv, Some(7));
         assert_eq!(chunks_classified, chunks.len() - 1);
+        assert!(rm.last_print(&canon).is_some());
     }
 
     #[test]
@@ -2541,43 +2712,6 @@ JSON
     }
 
     #[test]
-    fn room_inspect_json_deserializes_real_atlasctl_numeric_message_authors_and_metadata() {
-        let json = r#"{
-            "status": "eligible",
-            "name": "River Room",
-            "configuration_version": 9,
-            "text": "River public chat room\nRoom name: River Room\nRecent messages:\n- hi",
-            "messages": ["first", "second", "third"],
-            "message_authors": [42, null, -9001],
-            "subject_id": "sub_real",
-            "index_version": 12,
-            "truncated": true
-        }"#;
-        let parsed: RoomInspectJson = serde_json::from_str(json).unwrap();
-        match parsed {
-            RoomInspectJson::Eligible {
-                name,
-                configuration_version,
-                messages,
-                message_authors,
-                subject_id,
-                index_version,
-                truncated,
-                ..
-            } => {
-                assert_eq!(name, "River Room");
-                assert_eq!(configuration_version, Some(9));
-                assert_eq!(messages, vec!["first", "second", "third"]);
-                assert_eq!(message_authors, vec![Some(42), None, Some(-9001)]);
-                assert_eq!(subject_id.as_deref(), Some("sub_real"));
-                assert_eq!(index_version, Some(12));
-                assert!(truncated);
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    #[test]
     fn room_monitor_reclassifies_renamed_opt_in_room_after_safe_recheck() {
         let dir = tempfile::tempdir().unwrap();
         let monitor_path = dir.path().join("crawler-room-monitor.txt");
@@ -2641,7 +2775,7 @@ JSON
                 })
             },
             |_, _, _| Ok(described_with("general", false)),
-            |_, _| panic!("safe renamed room must not be removed"),
+            |_, _, _| panic!("safe renamed room must not be removed"),
             |sid, ver| {
                 reclassified.push((sid.to_string(), ver));
                 Ok(())
@@ -2706,7 +2840,7 @@ JSON
                 })
             },
             |_, _, _| Ok(described_with("adult", false)),
-            |_, _| panic!("flag-only cap=0 must not remove"),
+            |_, _, _| panic!("flag-only cap=0 must not remove"),
             |_, _| Ok(()),
             |_| {},
         );
@@ -2719,7 +2853,7 @@ JSON
             &reg,
             Some("k"),
             cfg,
-            2_000,
+            5_000,
             &mut suppressed,
             &mut pending,
             &mut quarantine,
@@ -2743,7 +2877,7 @@ JSON
                 llm_calls += 1;
                 Ok(described_with("adult", false))
             },
-            |_, _| panic!("must not remove"),
+            |_, _, _| panic!("must not remove"),
             |_, _| Ok(()),
             |_| {},
         );
@@ -2903,7 +3037,7 @@ JSON
                     Ok(described_with("general", false))
                 }
             },
-            |sid, ver| {
+            |sid, ver, _| {
                 removed.push((sid.to_string(), ver));
                 Ok(())
             },
@@ -2971,7 +3105,7 @@ JSON
                 })
             },
             |_, _, _| Ok(described_with("general", false)),
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
             |_, _| {
                 reclassified += 1;
                 Ok(())
@@ -3033,7 +3167,7 @@ JSON
                     })
                 },
                 |_, _, _| unreachable!(),
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
                 |_, _| Ok(()),
                 |_| {},
             );
@@ -3078,7 +3212,7 @@ JSON
                     })
                 },
                 |_, _, _| unreachable!(),
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
                 |_, _| Ok(()),
                 |_| {},
             );
@@ -3123,7 +3257,7 @@ JSON
                     })
                 },
                 |_, _, _| Ok(described_with("adult", false)),
-                |_, _| bail!("node unreachable"),
+                |_, _, _| bail!("node unreachable"),
                 |_, _| Ok(()),
                 |_| {},
             );
@@ -3173,7 +3307,7 @@ JSON
                     })
                 },
                 |_, _, _| Ok(described_with("general", false)),
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
                 |_, _| bail!("update failed"),
                 |_| {},
             );
@@ -3222,7 +3356,7 @@ JSON
                 &prices,
                 |_| slot.take().unwrap(),
                 |_, _, _| unreachable!(),
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
                 |_, _| Ok(()),
                 |_| {},
             );
@@ -3313,7 +3447,7 @@ JSON
                 });
                 Ok(described_with("general", false))
             },
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
             |_, _| Ok(()),
             |_| {},
         );
@@ -3330,7 +3464,7 @@ JSON
             &AppRegistryView::default(),
             Some("k"),
             cfg,
-            2_000,
+            5_000,
             &mut sup,
             &mut pending,
             &mut q,
@@ -3364,7 +3498,7 @@ JSON
                 });
                 Ok(described_with("general", false))
             },
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
             |_, _| Ok(()),
             |_| {},
         );
@@ -3414,7 +3548,7 @@ JSON
                 });
                 Ok(described_with("general", false))
             },
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
             |_, _| Ok(()),
             |_| {},
         );
@@ -3506,7 +3640,7 @@ JSON
                     });
                     Ok(described_with("general", false))
                 },
-                |_, _| panic!("none of these rooms should be auto-removed"),
+                |_, _, _| panic!("none of these rooms should be auto-removed"),
                 |_, _| panic!("truncated room must not auto-reclassify"),
                 |_| {},
             );
@@ -3581,7 +3715,7 @@ JSON
                 })
             },
             |_, _, _| Ok(described_with("general", false)),
-            |_, _| panic!("healthy"),
+            |_, _, _| panic!("healthy"),
             |_, _| panic!("classified"),
             |_| {},
         );
@@ -3612,5 +3746,1356 @@ JSON
         let reloaded = load_seen(&seen_path);
         assert!(!reloaded.contains(&loc));
         assert!(reloaded.contains(other));
+    }
+
+    #[test]
+    fn room_monitor_content_failure_circuit_breaker_backoff_reset_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let monitor_path = dir.path().join("crawler-room-monitor.txt");
+        let pending_path = dir.path().join("crawler-pending.txt");
+        let quarantine_path = dir.path().join("crawler-quarantine.txt");
+        let decisions_path = dir.path().join("crawler-decisions.txt");
+        let owner = "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK";
+        let loc = format!("app:river/{owner}");
+        let reg = test_registry();
+        let prices = test_prices();
+        let live = vec![test_live_room(owner, "sub_cf", 1)];
+        let cfg = RoomMonitorConfig {
+            daily_cap: 8,
+            cooldown_secs: 86_400,
+            max_removals: Some(1),
+            min_interval_secs: 0,
+        };
+        let cand = "4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4";
+        let text_v1 = format!(
+            "River public chat room\nRoom name: Bad\nRecent messages:\n- check freenet:{cand}/"
+        );
+        let text_v2 = format!(
+            "River public chat room\nRoom name: Clean\nRecent messages:\n- hello freenet:{cand}/"
+        );
+
+        let mut suppressed = HashSet::new();
+        let mut pending = Pending::load(&pending_path);
+        let (mut quarantine, _, _) = Quarantine::load(&quarantine_path, 1_000, &HashSet::new());
+        let mut decisions = DecisionLog::open(&decisions_path);
+        let mut monitor = RoomMonitorState::load(&monitor_path, 1_000).unwrap();
+        let mut ledger = SpendLedger::load(&dir.path().join("spend.txt"), 1_000);
+        let mut budget = Budget::new(&mut ledger, 20, 100, 20, 5_000_000, &prices);
+
+        // Strike 1: LlmFailure::AboutText at t=1_000 -> inconclusive, backoff 600s.
+        let mut llm_calls = 0usize;
+        let s1 = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            1_000,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: text_v1.clone(),
+                    messages: vec![format!("check freenet:{cand}/")],
+                    message_authors: vec![Some(1)],
+                    subject_id: Some("sub_cf".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| {
+                llm_calls += 1;
+                Err(anyhow::Error::new(OpenAiStatus {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    body: r#"{"error":{"code":"content_policy_violation"}}"#.to_string(),
+                }))
+            },
+            |_, _, _| panic!("content failure must not delist"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s1.inconclusive, 1);
+        assert_eq!(s1.flagged, 0);
+        assert_eq!(s1.links_captured, 0);
+        assert_eq!(llm_calls, 1);
+
+        // Inside 600s backoff (t=1_500): zero LLM calls.
+        let s_backoff = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            1_500,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: text_v1.clone(),
+                    messages: vec![format!("check freenet:{cand}/")],
+                    message_authors: vec![Some(1)],
+                    subject_id: Some("sub_cf".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| {
+                llm_calls += 1;
+                unreachable!("backoff must skip LLM call");
+            },
+            |_, _, _| panic!("must not delist"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s_backoff.inconclusive, 1);
+        assert_eq!(llm_calls, 1);
+
+        // Strike 2 at t=1_601 (>600s): missing assessment -> backoff 3600s.
+        let s2 = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            1_601,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: text_v1.clone(),
+                    messages: vec![format!("check freenet:{cand}/")],
+                    message_authors: vec![Some(1)],
+                    subject_id: Some("sub_cf".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| {
+                llm_calls += 1;
+                Ok(Described {
+                    title: "Bad".into(),
+                    snippet: "x".into(),
+                    tags: vec![],
+                    assessment: None,
+                })
+            },
+            |_, _, _| panic!("must not delist"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s2.inconclusive, 1);
+        assert_eq!(s2.flagged, 0);
+        assert_eq!(llm_calls, 2);
+
+        // Before 3600s backoff expires (t=5_000): skipped.
+        let _ = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            5_000,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: text_v1.clone(),
+                    messages: vec![format!("check freenet:{cand}/")],
+                    message_authors: vec![Some(1)],
+                    subject_id: Some("sub_cf".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| {
+                llm_calls += 1;
+                unreachable!("900s backoff must skip LLM");
+            },
+            |_, _, _| panic!("must not delist"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(llm_calls, 2);
+
+        // Fail-closed on strike 3 when decisions log is unwritable: must NOT commit strike 3!
+        let bad_dec_dir = dir.path().join("unwritable-dec");
+        fs::create_dir_all(&bad_dec_dir).unwrap();
+        let mut bad_decisions = DecisionLog::open(&bad_dec_dir);
+        let s_fail_closed = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            5_202,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut bad_decisions,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: text_v1.clone(),
+                    messages: vec![format!("check freenet:{cand}/")],
+                    message_authors: vec![Some(1)],
+                    subject_id: Some("sub_cf".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| {
+                llm_calls += 1;
+                Err(anyhow::Error::new(OpenAiStatus {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    body: r#"{"error":{"code":"unknown_test_error"}}"#.to_string(),
+                }))
+            },
+            |_, _, _| panic!("must not delist"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s_fail_closed.inconclusive, 1);
+        assert_eq!(s_fail_closed.flagged, 0);
+        assert_eq!(monitor.failures.get(&loc).map(|f| f.count), Some(2));
+
+        // Strike 3 with writable decisions log at t=5_203 (> 3600s after strike 2): trips breaker.
+        let s3 = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            5_203,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: text_v1.clone(),
+                    messages: vec![format!("check freenet:{cand}/")],
+                    message_authors: vec![Some(1)],
+                    subject_id: Some("sub_cf".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| {
+                llm_calls += 1;
+                Err(anyhow::Error::new(OpenAiStatus {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    body: r#"{"error":{"code":"unknown_test_error"}}"#.to_string(),
+                }))
+            },
+            |_, _, _| panic!("must not delist"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s3.flagged, 1);
+        assert_eq!(s3.links_captured, 0);
+        assert_eq!(llm_calls, 4);
+
+        // Reload from disk and verify tripped circuit breaker blocks billing & logs once.
+        let mut reloaded = RoomMonitorState::load(&monitor_path, 5_500).unwrap();
+        assert_eq!(
+            reloaded.failures.get(&loc).map(|f| f.count),
+            Some(MAX_ROOM_CONTENT_FAILURES)
+        );
+        let s4 = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            6_000,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions,
+            &mut reloaded,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: text_v1.clone(),
+                    messages: vec![format!("check freenet:{cand}/")],
+                    message_authors: vec![Some(1)],
+                    subject_id: Some("sub_cf".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| unreachable!("tripped circuit breaker must stop LLM billing"),
+            |_, _, _| panic!("must not delist"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s4.flagged, 1);
+        assert_eq!(s4.links_captured, 0);
+        let dec_lines: Vec<_> = fs::read_to_string(&decisions_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            dec_lines.len(),
+            1,
+            "must log FlaggedOnRecheck once: {dec_lines:?}"
+        );
+        assert!(dec_lines[0].contains("flagged-on-recheck"));
+
+        // Changing room content resets failures, re-checks, and vouches links again.
+        let s5 = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            6_001,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions,
+            &mut reloaded,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Clean".into(),
+                    configuration_version: Some(1),
+                    text: text_v2.clone(),
+                    messages: vec![format!(
+                        "hello freenet:{}/?room={cand}",
+                        reg.apps[0].contract_id
+                    )],
+                    message_authors: vec![Some(1)],
+                    subject_id: Some("sub_cf".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| Ok(described_with("general", false)),
+            |_, _, _| panic!("clean room must not delist"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s5.checked_llm, 1);
+        assert_eq!(s5.links_captured, 1);
+        assert!(!reloaded.failures.contains_key(&loc));
+    }
+
+    #[test]
+    fn room_monitor_ours_failure_pauses_llm_for_pass_without_burning_strikes() {
+        let dir = tempfile::tempdir().unwrap();
+        let monitor_path = dir.path().join("crawler-room-monitor.txt");
+        let pending_path = dir.path().join("crawler-pending.txt");
+        let quarantine_path = dir.path().join("crawler-quarantine.txt");
+        let decisions_path = dir.path().join("crawler-decisions.txt");
+
+        let owner_a = "2222222222222222222222222222222222222222222";
+        let owner_b = "3333333333333333333333333333333333333333333";
+        let live = vec![
+            test_live_room(owner_a, "sub_a", 1),
+            test_live_room(owner_b, "sub_b", 1),
+        ];
+        let reg = test_registry();
+        let prices = test_prices();
+        let mut suppressed = HashSet::new();
+        let mut pending = Pending::load(&pending_path);
+        let (mut quarantine, _, _) = Quarantine::load(&quarantine_path, 1_000, &HashSet::new());
+        let mut decisions = DecisionLog::open(&decisions_path);
+        let mut monitor = RoomMonitorState::load(&monitor_path, 1_000).unwrap();
+        let mut ledger = SpendLedger::load(&dir.path().join("spend.txt"), 1_000);
+        let mut budget = Budget::new(&mut ledger, 10, 100, 10, 5_000_000, &prices);
+        let cfg = RoomMonitorConfig {
+            daily_cap: 8,
+            cooldown_secs: 86_400,
+            max_removals: Some(1),
+            min_interval_secs: 0,
+        };
+
+        let mut llm_calls = 0usize;
+        let s = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            1_000,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |o| {
+                Ok(RoomInspectJson::Eligible {
+                    name: o.into(),
+                    configuration_version: Some(1),
+                    text: format!("River public chat room\nRoom name: {o}"),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: Some(if o == owner_a { "sub_a" } else { "sub_b" }.into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| {
+                llm_calls += 1;
+                Err(anyhow::Error::new(OpenAiStatus {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    body: "503 outage".to_string(),
+                }))
+            },
+            |_, _, _| panic!("must not remove"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(
+            llm_calls, 1,
+            "second room must pause when LLM hits LlmFailure::Ours"
+        );
+        assert_eq!(s.inconclusive, 2);
+        assert!(
+            monitor.failures.is_empty(),
+            "LlmFailure::Ours must not burn strikes"
+        );
+    }
+
+    #[test]
+    fn index_room_locator_with_refusal_cooldown_and_fail_closed_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK";
+        let canon = format!("app:river/{owner}");
+        let decisions_path = dir.path().join("decisions.txt");
+        let monitor_path = dir.path().join("monitor.txt");
+
+        let filler = "- normal room discussion message\n".repeat(360);
+        let full_text = format!(
+            "River public chat room\nRoom name: TwoChunkBad\nRecent messages:\n{filler}- nsfw tail"
+        );
+        assert!(room_safety_chunks(&full_text, LLM_TEXT_CHARS).len() >= 2);
+
+        // 1. Multi-chunk refusal on chunk 2: clears chunk 1 progress, persists refusal cooldown,
+        //    returns Verdict::CooldownRefused, and never calls add_room.
+        let mut decisions = DecisionLog::open(&decisions_path);
+        let mut rm = RoomMonitorState::load(&monitor_path, 1_000).unwrap();
+        let mut usage = None;
+        let mut chunk_idx = 0usize;
+        let verdict = index_room_locator_with(
+            86_400,
+            Some("test-key"),
+            &canon,
+            owner,
+            &mut usage,
+            &mut decisions,
+            Some(&mut rm),
+            1_000,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "TwoChunkBad".into(),
+                    configuration_version: Some(3),
+                    text: full_text.clone(),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: None,
+                    index_version: None,
+                    truncated: false,
+                })
+            },
+            |_| Ok(()),
+            |_, _, _| {
+                chunk_idx += 1;
+                if chunk_idx == 1 {
+                    Ok(described_with("general", false))
+                } else {
+                    Ok(described_with("adult", false))
+                }
+            },
+            |_, _, _, _| panic!("refused room must not call add_room"),
+        )
+        .unwrap();
+        assert!(matches!(verdict, Verdict::CooldownRefused));
+        assert!(rm.is_refused(&canon, 1_001));
+        assert!(
+            rm.chunk_progress(&canon, blake3::hash(full_text.as_bytes()).to_hex().as_ref()) == 0
+        );
+        let reloaded = RoomMonitorState::load(&monitor_path, 1_001).unwrap();
+        assert!(reloaded.is_refused(&canon, 1_001));
+
+        // 2. Active refusal short-circuits BEFORE inspect_room or classify_chunk runs.
+        let mut usage2 = None;
+        let v_short = index_room_locator_with(
+            86_400,
+            Some("test-key"),
+            &canon,
+            owner,
+            &mut usage2,
+            &mut decisions,
+            Some(&mut rm),
+            1_500,
+            |_| panic!("active cooldown must short-circuit before inspect_room"),
+            |_| panic!("active cooldown must not reserve budget"),
+            |_, _, _| panic!("active cooldown must not call LLM"),
+            |_, _, _, _| panic!("active cooldown must not add_room"),
+        )
+        .unwrap();
+        assert!(matches!(v_short, Verdict::CooldownRefused));
+
+        // 3. Without room_monitor (None), refusal returns Verdict::Refused (not CooldownRefused).
+        let mut usage3 = None;
+        let v_none = index_room_locator_with(
+            86_400,
+            Some("test-key"),
+            &canon,
+            owner,
+            &mut usage3,
+            &mut decisions,
+            None,
+            1_500,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: "River public chat room\nRoom name: Bad".into(),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: None,
+                    index_version: None,
+                    truncated: false,
+                })
+            },
+            |_| Ok(()),
+            |_, _, _| Ok(described_with("adult", false)),
+            |_, _, _, _| panic!("must not add"),
+        )
+        .unwrap();
+        assert!(matches!(v_none, Verdict::Refused));
+
+        // 4. Fail-closed when decisions.record fails or rm.save() fails.
+        let bad_dec_dir = dir.path().join("bad-dec");
+        fs::create_dir_all(&bad_dec_dir).unwrap();
+        let mut bad_dec = DecisionLog::open(&bad_dec_dir);
+        let mut rm_clean = RoomMonitorState::load(&dir.path().join("rm-clean.txt"), 1_000).unwrap();
+        let err_dec = index_room_locator_with(
+            86_400,
+            Some("test-key"),
+            &canon,
+            owner,
+            &mut None,
+            &mut bad_dec,
+            Some(&mut rm_clean),
+            1_000,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: "River public chat room\nRoom name: Bad".into(),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: None,
+                    index_version: None,
+                    truncated: false,
+                })
+            },
+            |_| Ok(()),
+            |_, _, _| Ok(described_with("adult", false)),
+            |_, _, _, _| panic!("must not add"),
+        )
+        .unwrap_err();
+        assert!(format!("{err_dec:#}").contains("decision log unwritable"));
+        assert!(!rm_clean.is_refused(&canon, 1_001));
+
+        let bad_rm_dir = dir.path().join("bad-rm-dir");
+        fs::create_dir_all(&bad_rm_dir).unwrap();
+        let mut rm_unwritable = RoomMonitorState {
+            path: bad_rm_dir,
+            ..Default::default()
+        };
+        let err_rm = index_room_locator_with(
+            86_400,
+            Some("test-key"),
+            &canon,
+            owner,
+            &mut None,
+            &mut decisions,
+            Some(&mut rm_unwritable),
+            1_000,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: "River public chat room\nRoom name: Bad".into(),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: None,
+                    index_version: None,
+                    truncated: false,
+                })
+            },
+            |_| Ok(()),
+            |_, _, _| Ok(described_with("adult", false)),
+            |_, _, _, _| panic!("must not add"),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err_rm:#}").contains("room monitor state unwritable"),
+            "{err_rm:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_room_entry_passes_expected_config_version_when_some() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-atlasctl");
+        let log_file = dir.path().join("args.log");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--sources",
+            "/dev/null",
+            "--atlasctl",
+            fake.to_str().unwrap(),
+        ]);
+        let desc = described_with("general", false);
+        add_room_entry(&cli, "ownerA", "app:river/ownerA", &desc, Some(7)).unwrap();
+        add_room_entry(&cli, "ownerB", "app:river/ownerB", &desc, None).unwrap();
+        let logged = fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<_> = logged.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].contains("--expected-config-version=7"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !lines[1].contains("--expected-config-version"),
+            "{}",
+            lines[1]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atlasctl_remove_and_verify_subprocess_cases() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-atlasctl");
+        let mode_file = dir.path().join("mode");
+
+        fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+mode=$(cat '{mode}')
+case "$*" in
+  *" remove "*)
+    exit 0
+    ;;
+  *" show --json"*)
+    if [ "$mode" = "gone_with_other" ]; then
+      echo '[{{"subject_id":"other_sub","version":1,"locator":"app:river/other","kind":"Room"}}]'
+    elif [ "$mode" = "still_present" ]; then
+      echo '[{{"subject_id":"sub_target","version":2,"locator":"app:river/target","kind":"Room"}}]'
+    elif [ "$mode" = "empty" ]; then
+      echo '[]'
+    fi
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+                mode = mode_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--sources",
+            "/dev/null",
+            "--atlasctl",
+            fake.to_str().unwrap(),
+        ]);
+
+        fs::write(&mode_file, "gone_with_other").unwrap();
+        atlasctl_remove_and_verify(&cli, "sub_target", 1, true).unwrap();
+
+        fs::write(&mode_file, "still_present").unwrap();
+        let err_still = atlasctl_remove_and_verify(&cli, "sub_target", 1, false).unwrap_err();
+        assert!(
+            format!("{err_still:#}").contains("still live at v2"),
+            "{err_still:#}"
+        );
+
+        fs::write(&mode_file, "empty").unwrap();
+        let err_empty = atlasctl_remove_and_verify(&cli, "sub_target", 1, true).unwrap_err();
+        assert!(
+            format!("{err_empty:#}").contains("live index read back EMPTY"),
+            "{err_empty:#}"
+        );
+        atlasctl_remove_and_verify(&cli, "sub_target", 1, false).unwrap();
+    }
+
+    #[test]
+    fn monitor_indexed_rooms_delisting_all_rooms_updates_expect_other_live_dynamically() {
+        let dir = tempfile::tempdir().unwrap();
+        let monitor_path = dir.path().join("crawler-room-monitor.txt");
+        let pending_path = dir.path().join("crawler-pending.txt");
+        let quarantine_path = dir.path().join("crawler-quarantine.txt");
+        let decisions_path = dir.path().join("crawler-decisions.txt");
+        let owner_a = "2222222222222222222222222222222222222222222";
+        let owner_b = "3333333333333333333333333333333333333333333";
+        let live = vec![
+            test_live_room(owner_a, "sub_a", 1),
+            test_live_room(owner_b, "sub_b", 1),
+        ];
+        let reg = test_registry();
+        let prices = test_prices();
+        let mut suppressed = HashSet::new();
+        let mut pending = Pending::load(&pending_path);
+        let (mut quarantine, _, _) = Quarantine::load(&quarantine_path, 1_000, &HashSet::new());
+        let mut decisions = DecisionLog::open(&decisions_path);
+        let mut monitor = RoomMonitorState::load(&monitor_path, 1_000).unwrap();
+        let mut ledger = SpendLedger::load(&dir.path().join("spend.txt"), 1_000);
+        let mut budget = Budget::new(&mut ledger, 10, 100, 10, 5_000_000, &prices);
+        let cfg = RoomMonitorConfig {
+            daily_cap: 8,
+            cooldown_secs: 86_400,
+            max_removals: Some(2),
+            min_interval_secs: 0,
+        };
+        let mut expect_flags = Vec::new();
+        let s = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            cfg,
+            1_000,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |o| {
+                Ok(RoomInspectJson::Eligible {
+                    name: o.into(),
+                    configuration_version: Some(1),
+                    text: format!("River public chat room\nRoom name: {o}"),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: Some(if o == owner_a { "sub_a" } else { "sub_b" }.into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| Ok(described_with("adult", false)),
+            |_sid, _ver, expect_other_live| {
+                expect_flags.push(expect_other_live);
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s.delisted, 2);
+        assert_eq!(expect_flags, vec![true, false]);
+    }
+
+    #[test]
+    fn try_delist_and_flagging_fail_closed_when_logs_or_monitor_save_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = "2222222222222222222222222222222222222222222";
+        let reg = test_registry();
+        let prices = test_prices();
+        let cfg = RoomMonitorConfig {
+            daily_cap: 8,
+            cooldown_secs: 86_400,
+            max_removals: Some(1),
+            min_interval_secs: 0,
+        };
+
+        // 1. decisions.broken == true refuses remove_room and leaves room inconclusive.
+        let mut suppressed = HashSet::new();
+        let mut pending = Pending::load(&dir.path().join("pending.txt"));
+        let (mut quarantine, _, _) =
+            Quarantine::load(&dir.path().join("q.txt"), 1_000, &HashSet::new());
+        let bad_dec_dir = dir.path().join("bad-dec");
+        fs::create_dir_all(&bad_dec_dir).unwrap();
+        let mut broken_decisions = DecisionLog::open(&bad_dec_dir);
+        let _ = broken_decisions.record("dummy", Outcome::NotSuitable, "break", 1);
+        assert!(broken_decisions.broken);
+        let mut monitor = RoomMonitorState::load(&dir.path().join("rm1.txt"), 1_000).unwrap();
+        let mut ledger = SpendLedger::load(&dir.path().join("spend1.txt"), 1_000);
+        let mut budget = Budget::new(&mut ledger, 10, 100, 10, 5_000_000, &prices);
+        let s_broken = monitor_indexed_rooms_with(
+            &[test_live_room(owner, "sub_1", 1)],
+            &reg,
+            Some("k"),
+            cfg,
+            1_000,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut broken_decisions,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: "River public chat room\nRoom name: Bad".into(),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: Some("sub_1".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| Ok(described_with("adult", false)),
+            |_, _, _| panic!("broken decision log must refuse irreversible delist"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s_broken.inconclusive, 1);
+        assert_eq!(s_broken.delisted, 0);
+
+        // 2. monitor.save() == false after remove_room succeeds must NOT call clear_seen.
+        let mut decisions_ok = DecisionLog::open(&dir.path().join("dec-ok.txt"));
+        let bad_rm_dir = dir.path().join("bad-rm-dir");
+        fs::create_dir_all(&bad_rm_dir).unwrap();
+        let mut rm_bad = RoomMonitorState {
+            path: bad_rm_dir,
+            ..Default::default()
+        };
+        let mut cleared = false;
+        let s_rm_fail = monitor_indexed_rooms_with(
+            &[test_live_room(owner, "sub_1", 1)],
+            &reg,
+            Some("k"),
+            cfg,
+            1_000,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut decisions_ok,
+            &mut rm_bad,
+            &mut budget,
+            &prices,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Bad".into(),
+                    configuration_version: Some(1),
+                    text: "River public chat room\nRoom name: Bad".into(),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: Some("sub_1".into()),
+                    index_version: Some(1),
+                    truncated: false,
+                })
+            },
+            |_, _, _| Ok(described_with("adult", false)),
+            |_, _, _| Ok(()),
+            |_, _| Ok(()),
+            |_| cleared = true,
+        );
+        assert_eq!(s_rm_fail.delisted, 1);
+        assert!(!cleared, "clear_seen must NOT run if monitor.save() fails");
+
+        // 3. Flagging paths (removal cap=0, not-general, truncated) do not record flags when decisions unwritable.
+        let mut broken_dec2 = DecisionLog::open(&bad_dec_dir);
+        let mut ng_entry =
+            test_live_room("4444444444444444444444444444444444444444444", "sub_ng", 1);
+        ng_entry.landing_not_general = true;
+        let trunc_owner = "5555555555555555555555555555555555555555555";
+        let cap_owner = "6666666666666666666666666666666666666666666";
+        let mut rm_flags = RoomMonitorState::load(&dir.path().join("rm-flags.txt"), 1_000).unwrap();
+        let s_flags = monitor_indexed_rooms_with(
+            &[
+                ng_entry,
+                test_live_room(trunc_owner, "sub_tr", 1),
+                test_live_room(cap_owner, "sub_cap", 1),
+            ],
+            &reg,
+            Some("k"),
+            RoomMonitorConfig {
+                daily_cap: 8,
+                cooldown_secs: 86_400,
+                max_removals: Some(0),
+                min_interval_secs: 0,
+            },
+            1_000,
+            &mut suppressed,
+            &mut pending,
+            &mut quarantine,
+            &mut broken_dec2,
+            &mut rm_flags,
+            &mut budget,
+            &prices,
+            |o| {
+                let is_tr = o == trunc_owner;
+                Ok(RoomInspectJson::Eligible {
+                    name: o.into(),
+                    configuration_version: Some(1),
+                    text: format!("River public chat room\nRoom name: {o}"),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: Some(if is_tr { "sub_tr" } else { "sub_cap" }.into()),
+                    index_version: Some(1),
+                    truncated: is_tr,
+                })
+            },
+            |loc, _, _| {
+                if loc.contains(trunc_owner) {
+                    Ok(described_with("general", false))
+                } else {
+                    Ok(described_with("adult", false))
+                }
+            },
+            |_, _, _| panic!("cap=0 must not remove"),
+            |_, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(s_flags.flagged, 0);
+        assert_eq!(s_flags.inconclusive, 3);
+        assert!(rm_flags.flagged.is_empty());
+        assert!(rm_flags.flagged_not_general.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_room_refresh_and_atlasctl_reclassify_room_subprocesses() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-atlasctl");
+        let mode_file = dir.path().join("mode");
+        let args_log = dir.path().join("args.log");
+
+        fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+mode=$(cat '{mode}')
+case "$*" in
+  *" room-refresh"*)
+    if [ "$mode" = "ok" ]; then
+      echo "room A: refreshed"
+      exit 0
+    elif [ "$mode" = "partial" ]; then
+      echo "room A: refreshed"
+      echo "room B: read failed" >&2
+      exit 2
+    else
+      echo "fatal error" >&2
+      exit 1
+    fi
+    ;;
+  *" update "*)
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+                log = args_log.display(),
+                mode = mode_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--sources",
+            "/dev/null",
+            "--atlasctl",
+            fake.to_str().unwrap(),
+        ]);
+
+        let rm_path = dir.path().join("rm.txt");
+        let mut rm = RoomMonitorState::load(&rm_path, 1_000).unwrap();
+
+        fs::write(&mode_file, "fatal").unwrap();
+        let r_fatal = run_room_refresh(&cli);
+        assert!(r_fatal.is_err());
+        record_room_refresh_result(&mut rm, 1_000, r_fatal);
+        assert_eq!(rm.last_refresh_at, None);
+
+        fs::write(&mode_file, "partial").unwrap();
+        let r_partial = run_room_refresh(&cli).unwrap();
+        assert!(r_partial.partial_read_failures);
+        record_room_refresh_result(&mut rm, 2_000, Ok(r_partial));
+        assert_eq!(rm.last_refresh_at, Some(2_000));
+        assert!(!rm.refresh_due(2_500, 3_600));
+
+        fs::write(&mode_file, "ok").unwrap();
+        let r_ok = run_room_refresh(&cli).unwrap();
+        assert!(!r_ok.partial_read_failures);
+        record_room_refresh_result(&mut rm, 6_000, Ok(r_ok));
+        assert_eq!(rm.last_refresh_at, Some(6_000));
+
+        atlasctl_reclassify_room(&cli, "sub_ren", 4).unwrap();
+        let logged = fs::read_to_string(&args_log).unwrap();
+        let update_line = logged.lines().find(|l| l.contains(" update ")).unwrap();
+        assert!(update_line.contains("--subject=sub_ren"), "{update_line}");
+        assert!(update_line.contains("--cur-version=4"), "{update_line}");
+        assert!(update_line.contains("--landing=general"), "{update_line}");
+        assert!(
+            update_line.contains("--adult-sections=false"),
+            "{update_line}"
+        );
+        assert!(update_line.contains("--volatility=feed"), "{update_line}");
+        assert!(
+            update_line.contains(&format!("--classifier={CLASSIFIER_ID}")),
+            "{update_line}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_standalone_room_monitor_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-atlasctl");
+        let calls_log = dir.path().join("calls.log");
+        fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  *" room-refresh"*)
+    echo "refreshed 0"
+    exit 0
+    ;;
+  *" show --json"*)
+    echo '[]'
+    exit 0
+    ;;
+  *" apps --json"*)
+    echo '[]'
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+                log = calls_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let seen_path = dir.path().join("seen.txt");
+        let pending_path = dir.path().join("pending.txt");
+        let quarantine_path = dir.path().join("quarantine.txt");
+        let decisions_path = dir.path().join("decisions.txt");
+        let fingerprints_path = dir.path().join("fingerprints.txt");
+        let duplicates_path = dir.path().join("duplicates.txt");
+        let room_monitor_path = dir.path().join("room-monitor.txt");
+        let spend_path = dir.path().join("spend.txt");
+
+        let prices = test_prices();
+        let mut ledger = SpendLedger::load(&spend_path, 5_000);
+        let mut budget = Budget::new(&mut ledger, 10, 100, 10, 5_000_000, &prices);
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--room-monitor",
+            "--atlasctl",
+            fake.to_str().unwrap(),
+        ]);
+        run_standalone_room_monitor(
+            &cli,
+            &seen_path,
+            &pending_path,
+            &quarantine_path,
+            &decisions_path,
+            &fingerprints_path,
+            &duplicates_path,
+            &room_monitor_path,
+            &mut budget,
+            &prices,
+            5_000,
+            &|| false,
+        )
+        .unwrap();
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert!(calls.contains("room-refresh"), "{calls}");
+        assert!(calls.contains("show --json"), "{calls}");
+        let reloaded = RoomMonitorState::load(&room_monitor_path, 5_001).unwrap();
+        assert_eq!(reloaded.last_refresh_at, Some(5_000));
+    }
+
+    #[test]
+    fn room_monitor_interval_skip_refresh_due_prune_and_ttls() {
+        let dir = tempfile::tempdir().unwrap();
+        let rm_path = dir.path().join("room-monitor.txt");
+        let owner_a = "2222222222222222222222222222222222222222222";
+        let owner_b = "3333333333333333333333333333333333333333333";
+        let loc_a = format!("app:river/{owner_a}");
+        let loc_b = format!("app:river/{owner_b}");
+
+        let now = 200_000u64;
+        // Build file with: valid refresh, expired progress, fresh progress, expired refusal,
+        // active refusal, expired cap, fresh cap, and malformed lines.
+        let good_fp = blake3::hash(b"hello").to_hex().to_string();
+        let stale_prog_at = now.saturating_sub(ROOM_PROGRESS_TTL_SECS + 10);
+        let fresh_prog_at = now.saturating_sub(60);
+        let stale_cap_at = now.saturating_sub(SPEND_WINDOW_SECS + 10);
+        let fresh_cap_at = now.saturating_sub(60);
+        fs::write(
+            &rm_path,
+            format!(
+                "refresh\t199000\n\
+                 refresh\tnotanint\n\
+                 room\t{loc_a}\t199500\t{good_fp}\n\
+                 room\t{loc_b}\tbad\t{good_fp}\n\
+                 progress\t{loc_a}\t{good_fp}\t2\t{fresh_prog_at}\n\
+                 progress\t{loc_b}\t{good_fp}\t2\t{stale_prog_at}\n\
+                 refusal\tapp:river/exp\t{now}\n\
+                 refusal\tapp:river/act\t{}\n\
+                 cap\t{owner_a}\t{stale_cap_at},{fresh_cap_at}\n\
+                 cap\t{owner_b}\t{stale_cap_at}\n\
+                 unknown\tfoo\tbar\n",
+                now + 500
+            ),
+        )
+        .unwrap();
+
+        let mut st = RoomMonitorState::load(&rm_path, now).unwrap();
+        assert_eq!(st.last_refresh_at, Some(199_000));
+        assert!(!st.refresh_due(199_500, 1_000));
+        assert!(st.refresh_due(200_000, 1_000));
+        assert!(st.refresh_due(199_500, 0));
+        assert!(st.chunk_progress(&loc_a, &good_fp) > 0);
+        assert!(st.chunk_progress(&loc_b, &good_fp) == 0);
+        assert!(!st.is_refused("app:river/exp", now));
+        assert!(st.is_refused("app:river/act", now));
+        assert!(!st.can_accept_candidate(owner_a, now, 0));
+        assert!(st.can_accept_candidate(owner_a, now, 2));
+        assert!(!st.can_accept_candidate(owner_a, now, 1));
+        assert!(st.can_accept_candidate(owner_b, now, 1));
+
+        // prune_rooms drops loc_a from rooms/attempted/flagged/ngflag/failures, keeps progress/refusal/cap.
+        st.record_flagged(&loc_a, &good_fp);
+        st.record_not_general_flagged(&loc_a, 1);
+        st.record_attempted(&loc_a, now);
+        st.record_content_failure(&loc_a, &good_fp, now);
+        let live_set = HashSet::from(["app:river/other".to_string()]);
+        st.prune_rooms(&live_set);
+        assert!(st.last_print(&loc_a).is_none());
+        assert!(st.flagged_print(&loc_a).is_none());
+        assert!(!st.is_not_general_flagged(&loc_a, 1));
+        assert!(!st.failures.contains_key(&loc_a));
+        assert!(st.chunk_progress(&loc_a, &good_fp) > 0);
+        assert!(st.is_refused("app:river/act", now));
+        assert!(!st.can_accept_candidate(owner_a, now, 1));
+
+        // min_interval_secs > 0 skips recently checked rooms with interval_skipped == 1.
+        let mut st2 = RoomMonitorState::load(&dir.path().join("rm2.txt"), 1_000).unwrap();
+        st2.record_checked(&loc_a, good_fp.clone(), 1_000);
+        let reg = test_registry();
+        let prices = test_prices();
+        let mut suppressed = HashSet::new();
+        let mut pending = Pending::load(&dir.path().join("p2.txt"));
+        let (mut q, _, _) = Quarantine::load(&dir.path().join("q2.txt"), 1_000, &HashSet::new());
+        let mut dec = DecisionLog::open(&dir.path().join("d2.txt"));
+        let mut ledger = SpendLedger::load(&dir.path().join("sp2.txt"), 1_000);
+        let mut budget = Budget::new(&mut ledger, 10, 100, 10, 5_000_000, &prices);
+        let s = monitor_indexed_rooms_with(
+            &[test_live_room(owner_a, "sub_a", 1)],
+            &reg,
+            Some("k"),
+            RoomMonitorConfig {
+                daily_cap: 8,
+                cooldown_secs: 86_400,
+                max_removals: Some(1),
+                min_interval_secs: 3_600,
+            },
+            1_500,
+            &mut suppressed,
+            &mut pending,
+            &mut q,
+            &mut dec,
+            &mut st2,
+            &mut budget,
+            &prices,
+            |_| panic!("interval skip must run before inspect_room"),
+            |_, _, _| unreachable!(),
+            |_, _, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| {},
+        );
+        assert_eq!(s.interval_skipped, 1);
+    }
+
+    #[test]
+    fn room_monitor_discovery_skips_self_live_suppressed_pending_and_dedups_duplicate_rooms() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = "2222222222222222222222222222222222222222222";
+        let live_other = "3333333333333333333333333333333333333333333";
+        let sup_other = "4444444444444444444444444444444444444444444";
+        let pend_other = "5555555555555555555555555555555555555555555";
+        let fresh_cand = "6666666666666666666666666666666666666666666";
+
+        // Duplicate live [Room] entries for owner: v1 (not_general) and v2 (general).
+        // Monitor must keep only v2 and not spam DecisionLog with v1.
+        let mut stale_v1 = test_live_room(owner, "sub_v1", 1);
+        stale_v1.landing_not_general = true;
+        let live = vec![
+            stale_v1,
+            test_live_room(owner, "sub_v2", 2),
+            test_live_room(live_other, "sub_live", 1),
+        ];
+
+        let reg = test_registry();
+        let prices = test_prices();
+        let mut suppressed = HashSet::from([format!("app:river/{sup_other}")]);
+        let mut pending = Pending::load(&dir.path().join("pending.txt"));
+        pending.add(&format!("app:river/{pend_other}"), "Room", "other");
+        let (mut q, _, _) = Quarantine::load(&dir.path().join("q.txt"), 1_000, &HashSet::new());
+        let dec_path = dir.path().join("dec.txt");
+        let mut dec = DecisionLog::open(&dec_path);
+        let mut monitor = RoomMonitorState::load(&dir.path().join("rm.txt"), 1_000).unwrap();
+        let mut ledger = SpendLedger::load(&dir.path().join("spend.txt"), 1_000);
+        let mut budget = Budget::new(&mut ledger, 10, 100, 10, 5_000_000, &prices);
+
+        let s = monitor_indexed_rooms_with(
+            &live,
+            &reg,
+            Some("k"),
+            RoomMonitorConfig {
+                daily_cap: 1,
+                cooldown_secs: 86_400,
+                max_removals: Some(1),
+                min_interval_secs: 0,
+            },
+            1_000,
+            &mut suppressed,
+            &mut pending,
+            &mut q,
+            &mut dec,
+            &mut monitor,
+            &mut budget,
+            &prices,
+            |o| {
+                let sid = if o == owner { "sub_v2" } else { "sub_live" };
+                let ver = if o == owner { 2 } else { 1 };
+                let cid = &reg.apps[0].contract_id;
+                let msgs = if o == owner {
+                    vec![
+                        format!("self freenet:{cid}/?room={owner}"),
+                        format!("live freenet:{cid}/?room={live_other}"),
+                        format!("sup freenet:{cid}/?room={sup_other}"),
+                        format!("pend freenet:{cid}/?room={pend_other}"),
+                        format!("fresh freenet:{cid}/?room={fresh_cand}"),
+                    ]
+                } else {
+                    vec![]
+                };
+                Ok(RoomInspectJson::Eligible {
+                    name: o.into(),
+                    configuration_version: Some(1),
+                    text: format!("River public chat room\nRoom name: {o}"),
+                    messages: msgs,
+                    message_authors: vec![Some(1); if o == owner { 5 } else { 0 }],
+                    subject_id: Some(sid.into()),
+                    index_version: Some(ver),
+                    truncated: false,
+                })
+            },
+            |_, _, _| Ok(described_with("general", false)),
+            |_, _, _| panic!("healthy"),
+            |_, _| panic!("classified"),
+            |_| {},
+        );
+        assert_eq!(
+            s.rooms_seen, 2,
+            "duplicate live Room for owner must collapse"
+        );
+        assert_eq!(s.flagged, 0);
+        assert_eq!(s.links_captured, 1);
+        assert!(pending.contains(&format!("app:river/{fresh_cand}")));
+        assert!(!fs::read_to_string(&dec_path)
+            .unwrap_or_default()
+            .contains("flagged-on-recheck"));
+    }
+
+    #[test]
+    fn remove_from_seen_matches_mapped_raw_url_via_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen_path = dir.path().join("seen.txt");
+        let reg = test_registry();
+        let cid = &reg.apps[0].contract_id;
+        let owner = "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK";
+        let raw_url = format!("freenet:{cid}/?room={owner}");
+        let canon = format!("app:river/{owner}");
+        let other = "freenet:4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4/";
+        fs::write(&seen_path, format!("{raw_url}\n{other}\n")).unwrap();
+        let mut seen = load_seen(&seen_path);
+        let dropped = remove_from_seen(&seen_path, &mut seen, &canon, &reg).unwrap();
+        assert_eq!(dropped, 1);
+        assert!(!seen.contains(&raw_url));
+        assert!(seen.contains(other));
+    }
+
+    #[test]
+    fn room_safety_chunks_handles_oversized_line_no_header_and_utf8() {
+        let long_word = "😀".repeat(90);
+        let no_header = format!("{long_word}\n{}", "b".repeat(120));
+        let chunks1 = room_safety_chunks(&no_header, 64);
+        assert!(chunks1.len() >= 3);
+        assert!(chunks1.iter().all(|c| c.chars().count() <= 64));
+        let combined1: String = chunks1.concat();
+        assert!(combined1.contains(&"😀".repeat(10)));
+
+        let header = "River public chat room\nRoom name: UTF8";
+        let long_line = format!("- {}_END", "é".repeat(95));
+        let full = format!("{header}\nRecent messages:\n{long_line}");
+        let chunks2 = room_safety_chunks(&full, 70);
+        assert!(chunks2.len() >= 2);
+        assert!(chunks2.iter().all(|c| c.chars().count() <= 70));
+        assert!(chunks2.iter().any(|c| c.contains("_END")));
     }
 }

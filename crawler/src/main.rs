@@ -468,7 +468,9 @@ struct Cli {
     /// `atlas-recheck.timer`: it walks the LIVE index (`atlasctl show --json`),
     /// not the pending queue, re-renders each crawler-described site, and calls
     /// the model only for a site whose content changed since the last pass,
-    /// correcting or flagging it. See `run_recheck_pass`.
+    /// correcting or flagging it. Waits briefly for `crawler.lock` if an
+    /// active daemon pass is finishing (the daemon releases the lock between
+    /// iterations). See `run_recheck_pass`.
     #[arg(long)]
     recheck: bool,
     /// Discard the stored decision about a locator and queue it for a fresh
@@ -478,8 +480,9 @@ struct Cli {
     /// to the pending queue as a curated entry. A target that matches nothing is
     /// reported and NOT queued, so a typo cannot spend a paid attempt.
     ///
-    /// Stop `atlas-crawler.service` before using this: it rewrites files the
-    /// running daemon appends to, and there is no locking.
+    /// Shares `crawler.lock` with the daemon (which holds it only during an
+    /// active pass and releases it while sleeping); stop
+    /// `atlas-crawler.service` first or run while no pass is active.
     ///
     /// The recovery path for a decision that was WRONG. Every verdict except a
     /// transient failure is terminal: it lands in `crawler-seen.txt`, the capture
@@ -2901,9 +2904,10 @@ impl DecisionLog {
     }
 }
 
-/// Exclusive advisory file lock serializing all `atlas-crawler` writer modes
-/// (daemon crawl, `--room-monitor`, `--recheck`, `--forget`, `--dedup-backfill`,
-/// `--rewrite-decision-log --apply`) on the same state directory.
+/// Exclusive advisory file lock serializing all `atlas-crawler` state-writer
+/// modes (daemon crawl per pass, `--room-monitor`, `--recheck`, `--forget`,
+/// `--dedup-backfill`, `--rewrite-decision-log --apply`) on the same state
+/// directory.
 struct StateLock {
     _file: fs::File,
 }
@@ -2932,6 +2936,23 @@ impl StateLock {
             }
             Err(fs::TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+    }
+
+    fn acquire_with_wait(path: &Path, timeout: Duration) -> Result<Self> {
+        let start = Instant::now();
+        loop {
+            match Self::try_acquire(path) {
+                Ok(lock) => return Ok(lock),
+                Err(err) if start.elapsed() < timeout => {
+                    let msg = format!("{err:#}");
+                    if !msg.contains("another atlas-crawler process holds") {
+                        return Err(err);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -3163,7 +3184,7 @@ fn main() -> Result<()> {
     }
 
     if cli.recheck {
-        let _state_lock = StateLock::try_acquire(&state_lock_path)?;
+        let _state_lock = StateLock::acquire_with_wait(&state_lock_path, Duration::from_secs(120))?;
         let prices = Prices::from_cli(cli.input_price, cli.output_price)?;
         let monthly_max = usd_to_micros(cli.monthly_max, "--monthly-max")?;
         let mut ledger = SpendLedger::load(&spend_path, now_secs());
@@ -3215,10 +3236,13 @@ fn main() -> Result<()> {
         );
     }
 
-    let _state_lock = StateLock::try_acquire(&state_lock_path)?;
     let mut state = CrawlState::default();
 
     loop {
+        // Hold the state lock ONLY during the active pass so daily `--recheck`
+        // (and operator repair flags) can run while the daemon sleeps between
+        // iterations.
+        let state_lock = StateLock::try_acquire(&state_lock_path)?;
         if let Err(e) = run_once(
             &cli,
             &seen_path,
@@ -3233,6 +3257,7 @@ fn main() -> Result<()> {
         ) {
             eprintln!("crawl run error: {e:#}");
         }
+        drop(state_lock);
         match cli.interval {
             Some(secs) => {
                 eprintln!("sleeping {secs}s…");
@@ -3349,9 +3374,7 @@ fn run_once(
         .context("--sources is required for a crawl run")?;
     let sources = fs::read_to_string(sources_path)
         .with_context(|| format!("reading sources {}", sources_path.display()))?;
-    let key = std::env::var("OPENAI_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty());
+    let key = openai_api_key();
     if key.is_none() {
         eprintln!(
             "OPENAI_API_KEY not set — only curated sources will be indexed \
@@ -3443,10 +3466,25 @@ fn run_once(
     if released_dups > 0 {
         eprintln!("released {released_dups} held duplicate(s) whose canonical left the index");
     }
-    let mut room_monitor = RoomMonitorState::load(room_monitor_path, now_secs())?;
+    let mut room_monitor = if cli.no_room_monitor {
+        match RoomMonitorState::load(room_monitor_path, now_secs()) {
+            Ok(rm) => Some(rm),
+            Err(e) => {
+                eprintln!(
+                    "warn: --no-room-monitor set; ignoring unreadable room monitor state {}: {e:#}",
+                    room_monitor_path.display()
+                );
+                None
+            }
+        }
+    } else {
+        Some(RoomMonitorState::load(room_monitor_path, now_secs())?)
+    };
     let mut suppressed = capture_filter(&seen, &quarantine);
-    for refused_loc in room_monitor.active_refusals(now_secs()) {
-        suppressed.insert(refused_loc);
+    if let Some(ref rm) = room_monitor {
+        for refused_loc in rm.active_refusals(now_secs()) {
+            suppressed.insert(refused_loc);
+        }
     }
     // Discovery must not re-queue a held duplicate: a hub re-rendered hourly would
     // otherwise pay a render and a contract GET for it every time. The operator's
@@ -3559,27 +3597,17 @@ fn run_once(
     // `--max` (and vice versa) while sharing `--daily-max` and `--monthly-max`.
     drop(budget);
     if !cli.no_room_monitor {
+        let rm = room_monitor
+            .as_mut()
+            .expect("room_monitor is always loaded when !cli.no_room_monitor");
         let rm_now = now_secs();
         let rm_interval = effective_room_monitor_interval(cli);
         // Refresh currently indexed [Room] entries on the monitor interval so
         // rooms that went private, disabled `listed` / `public_admission`, went
         // unreachable, or renamed are updated or delisted before we inspect them.
-        if room_monitor.refresh_due(rm_now, rm_interval) {
-            match run_room_refresh(cli) {
-                Ok(out) => {
-                    room_monitor.record_refresh(rm_now);
-                    room_monitor.save();
-                    let trimmed = out.trim();
-                    if !trimmed.is_empty() {
-                        for line in trimmed.lines() {
-                            eprintln!("room-refresh: {}", redact_secrets(line));
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("warn: room-refresh failed (continuing with monitor pass): {e:#}");
-                }
-            }
+        if rm.refresh_due(rm_now, rm_interval) {
+            let res = run_room_refresh(cli);
+            record_room_refresh_result(rm, rm_now, res);
         }
 
         // Monitor every currently indexed [Room] entry: skip quiet rooms at
@@ -3611,7 +3639,7 @@ fn run_once(
                     &mut pending,
                     &mut quarantine,
                     &mut decisions,
-                    &mut room_monitor,
+                    rm,
                     &mut room_budget,
                     &prices,
                 );
@@ -3641,7 +3669,7 @@ fn run_once(
             anyhow::bail!("pending queue could not be persisted after room monitor pass");
         }
         let _ = quarantine.save();
-        let _ = room_monitor.save();
+        let _ = rm.save();
     }
 
     let mut budget = Budget::new(
@@ -3683,9 +3711,9 @@ fn run_once(
         }
         let mapped_for_cooldown = registry.map_locator(&loc).unwrap_or_else(|| loc.clone());
         let now_item = now_secs();
-        if room_monitor.is_refused(&loc, now_item)
-            || room_monitor.is_refused(&mapped_for_cooldown, now_item)
-        {
+        if room_monitor.as_ref().is_some_and(|rm| {
+            rm.is_refused(&loc, now_item) || rm.is_refused(&mapped_for_cooldown, now_item)
+        }) {
             eprintln!("  skipping {loc}: in room refusal cooldown");
             pending.remove(&loc);
             continue;
@@ -3735,7 +3763,7 @@ fn run_once(
             &mut usage,
             &mut decisions,
             &mut dedup,
-            Some(&mut room_monitor),
+            room_monitor.as_mut(),
             Some((&mut budget, &prices)),
             now_secs(),
         );
@@ -3958,7 +3986,9 @@ fn run_once(
     pending.advance_cursor(authors_served.len(), bucket_count);
     pending.report_refusals();
     let _ = pending.save();
-    room_monitor.save();
+    if let Some(ref mut rm) = room_monitor {
+        rm.save();
+    }
 
     if registry.apps.is_empty() {
         eprintln!(
@@ -8699,6 +8729,17 @@ fn describe_request_body(model: &str, system: &str, user: &str) -> serde_json::V
 #[cfg(test)]
 thread_local! {
     static TEST_OPENAI_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static TEST_OPENAI_KEY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn openai_api_key() -> Option<String> {
+    #[cfg(test)]
+    if let Some(k) = TEST_OPENAI_KEY.with(|c| c.borrow().clone()) {
+        return (!k.is_empty()).then_some(k);
+    }
+    std::env::var("OPENAI_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
 }
 
 fn openai_chat_completions_url() -> String {
@@ -19159,5 +19200,270 @@ mod tests {
         let col_text = fs::read_to_string(&col_decisions).unwrap();
         assert!(col_text.contains("room-not-eligible"), "{col_text}");
         assert!(col_text.contains("kind Site"), "{col_text}");
+    }
+
+    #[test]
+    fn budget_try_take_extra_chunk_respects_all_caps_and_broken_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let prices = Prices::from_cli(0.40, 1.60).unwrap();
+
+        // 1. remaining == 0 exhausts try_take_extra_chunk immediately.
+        let mut ledger = SpendLedger::load(&dir.path().join("sp1.txt"), 1_000);
+        let mut b1 = Budget::new(&mut ledger, 1, 10, 1, 5_000_000, &prices);
+        b1.try_take("host_a").unwrap();
+        b1.settle(Some(1_000));
+        assert!(matches!(b1.try_take_extra_chunk(), Err(Denied::Exhausted)));
+
+        // 2. daily_max caps extra chunks even when per_host_max == 1 (shared locator).
+        let mut ledger2 = SpendLedger::load(&dir.path().join("sp2.txt"), 1_000);
+        let mut b2 = Budget::new(&mut ledger2, 10, 2, 1, 5_000_000, &prices);
+        b2.try_take("host_a").unwrap();
+        b2.settle(Some(1_000));
+        b2.try_take_extra_chunk().unwrap();
+        b2.settle(Some(1_000));
+        assert!(matches!(b2.try_take_extra_chunk(), Err(Denied::Exhausted)));
+
+        // 3. monthly_max caps extra chunks.
+        let mut ledger3 = SpendLedger::load(&dir.path().join("sp3.txt"), 1_000);
+        let reserve = reserve_micros(&prices);
+        let mut b3 = Budget::new(&mut ledger3, 10, 10, 10, reserve * 2 - 1, &prices);
+        b3.try_take("host_a").unwrap();
+        b3.settle(Some(reserve));
+        assert!(matches!(b3.try_take_extra_chunk(), Err(Denied::Exhausted)));
+
+        // 4. broken ledger refuses extra chunks.
+        let bad_dir = dir.path().join("bad-ledger-dir");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let mut broken = SpendLedger::load(&bad_dir, 1_000);
+        assert!(broken.broken);
+        let mut b4 = Budget::new(&mut broken, 10, 10, 10, 5_000_000, &prices);
+        assert!(matches!(b4.try_take_extra_chunk(), Err(Denied::Exhausted)));
+    }
+
+    #[test]
+    fn state_lock_acquire_with_wait_succeeds_after_holder_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("crawler.lock");
+        let holder = StateLock::try_acquire(&lock_path).unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+        let reacquired = StateLock::acquire_with_wait(&lock_path, Duration::from_secs(2))
+            .expect("acquire_with_wait must succeed once daemon releases lock");
+        drop(reacquired);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn cli_room_monitor_conflicts_with_other_oneshot_modes() {
+        for args in [
+            vec!["atlas-crawler", "--room-monitor", "--no-room-monitor"],
+            vec!["atlas-crawler", "--room-monitor", "--recheck"],
+            vec![
+                "atlas-crawler",
+                "--room-monitor",
+                "--forget",
+                "https://example.com/",
+            ],
+        ] {
+            let flag = args[2];
+            let err = match Cli::try_parse_from(args) {
+                Ok(_) => panic!("expected argument conflict for {flag}"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "expected conflict for {flag}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_once_no_room_monitor_bypasses_unreadable_state_and_handles_cooldown_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources.txt");
+        let seen_path = dir.path().join("seen.txt");
+        let spend_path = dir.path().join("spend.txt");
+        let pending_path = dir.path().join("pending.txt");
+        let quarantine_path = dir.path().join("quarantine.txt");
+        let decisions_path = dir.path().join("decisions.txt");
+        let fingerprints_path = dir.path().join("fingerprints.txt");
+        let duplicates_path = dir.path().join("duplicates.txt");
+
+        // 1. --no-room-monitor succeeds even when crawler-room-monitor.txt is a directory (unreadable).
+        let bad_rm_dir = dir.path().join("unreadable-rm-dir");
+        fs::create_dir_all(&bad_rm_dir).unwrap();
+        fs::write(&sources, "").unwrap();
+        let fake = dir.path().join("fake-atlasctl");
+        fs::write(
+            &fake,
+            "#!/bin/sh\ncase \"$*\" in\n  *\" apps --json\"*) echo '[]'; exit 0;;\n  *\" show --json\"*) echo '[]'; exit 0;;\nesac\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_no_rm = Cli::parse_from([
+            "atlas-crawler",
+            "--no-room-monitor",
+            "--sources",
+            sources.to_str().unwrap(),
+            "--atlasctl",
+            fake.to_str().unwrap(),
+            "--room-monitor-state",
+            bad_rm_dir.to_str().unwrap(),
+        ]);
+        let mut state = CrawlState::default();
+        run_once(
+            &cli_no_rm,
+            &seen_path,
+            &spend_path,
+            &pending_path,
+            &quarantine_path,
+            &decisions_path,
+            &fingerprints_path,
+            &duplicates_path,
+            &bad_rm_dir,
+            &mut state,
+        )
+        .expect("--no-room-monitor must bypass unreadable room-monitor state");
+
+        // 2. Phase 2 Verdict::CooldownRefused in run_once removes from pending and does NOT write seen.txt,
+        //    then pre-Phase-2 cooldown skip drops re-queued raw/mapped spellings without inspecting.
+        let rm_path = dir.path().join("rm-state.txt");
+        let owner = "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK";
+        let river_cid = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
+        let canon = format!("app:river/{owner}");
+        let raw_url = format!("freenet:{river_cid}/?room={owner}");
+        fs::write(&sources, format!("{canon}\n")).unwrap();
+        let inspect_calls = dir.path().join("inspect-calls.log");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let inner = r#"{"title":"AdultRoom","snippet":"adult room","tags":[],"suitable_for_general_audience":false,"volatility":"feed","distributes_complete_works":false,"distinct_rightsholders":0,"claims_own_authorship":false,"release_markers":false,"recognized_commercial_work":false}"#;
+                let body = serde_json::json!({
+                    "choices": [{"message": {"content": inner}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        struct ResetOpenAi;
+        impl Drop for ResetOpenAi {
+            fn drop(&mut self) {
+                TEST_OPENAI_URL.with(|c| *c.borrow_mut() = None);
+                TEST_OPENAI_KEY.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _reset_openai = ResetOpenAi;
+        TEST_OPENAI_URL
+            .with(|c| *c.borrow_mut() = Some(format!("http://{addr}/v1/chat/completions")));
+        TEST_OPENAI_KEY.with(|c| *c.borrow_mut() = Some("test-openai-key".to_string()));
+
+        fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *" apps --json"*)
+    echo '{{"apps":{{"river":{{"contract_id":"{cid}","link_template":"/?room={{resource}}{{path}}"}}}}}}'
+    exit 0
+    ;;
+  *" show --json"*)
+    echo '[]'
+    exit 0
+    ;;
+  *" room-refresh"*)
+    exit 0
+    ;;
+  *" room-inspect "*)
+    echo "inspected" >> '{calls}'
+    echo '{{"status":"eligible","name":"AdultRoom","configuration_version":1,"text":"River public chat room\\nRoom name: AdultRoom","messages":[],"message_authors":[],"truncated":false}}'
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+                cid = river_cid,
+                calls = inspect_calls.display()
+            ),
+        )
+        .unwrap();
+
+        let cli_rm = Cli::parse_from([
+            "atlas-crawler",
+            "--sources",
+            sources.to_str().unwrap(),
+            "--atlasctl",
+            fake.to_str().unwrap(),
+            "--room-monitor-state",
+            rm_path.to_str().unwrap(),
+            "--room-monitor-interval=3600",
+        ]);
+        run_once(
+            &cli_rm,
+            &seen_path,
+            &spend_path,
+            &pending_path,
+            &quarantine_path,
+            &decisions_path,
+            &fingerprints_path,
+            &duplicates_path,
+            &rm_path,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&inspect_calls).unwrap().lines().count(),
+            1
+        );
+        assert!(
+            !load_seen(&seen_path).contains(&canon),
+            "CooldownRefused must NOT permanently record room in seen.txt"
+        );
+        assert!(
+            !Pending::load(&pending_path).contains(&canon),
+            "CooldownRefused must drop room from pending"
+        );
+        let rm_loaded = room_monitor::RoomMonitorState::load(&rm_path, now_secs()).unwrap();
+        assert!(rm_loaded.is_refused(&canon, now_secs()));
+
+        // Seed raw river URL directly into pending and run again: Phase 2 cooldown skip
+        // must skip via mapped_for_cooldown without calling room-inspect.
+        let mut p2 = Pending::load(&pending_path);
+        assert!(p2.add(&raw_url, "Room", "manual"));
+        assert!(p2.save());
+        run_once(
+            &cli_rm,
+            &seen_path,
+            &spend_path,
+            &pending_path,
+            &quarantine_path,
+            &decisions_path,
+            &fingerprints_path,
+            &duplicates_path,
+            &rm_path,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&inspect_calls).unwrap().lines().count(),
+            1,
+            "Phase 2 cooldown skip must not call room-inspect for mapped raw URL"
+        );
+        assert!(!Pending::load(&pending_path).contains(&raw_url));
     }
 }

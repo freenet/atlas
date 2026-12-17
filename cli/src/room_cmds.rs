@@ -542,16 +542,18 @@ fn decision_for(owner: &VerifyingKey, state: Option<Vec<u8>>) -> Decision {
     decision_for_submission(owner, state, true)
 }
 
+fn verify_fetched_index(dir: &Path, slug: &str, s: IndexState) -> Result<IndexState> {
+    let params = index_params(dir, slug)?;
+    s.verify(&params)
+        .map_err(|e| anyhow!("live index state failed verification: {e}"))?;
+    Ok(s)
+}
+
 async fn require_index(cli: &Cli, dir: &Path) -> Result<IndexState> {
     // `fresh = true`: this is a write path, and a stale read is how a refresh
     // would republish or tombstone against a copy that lags the network.
     match fetch_state(cli, dir, true).await? {
-        IndexRead::Present(s) => {
-            let params = index_params(dir, &cli.slug)?;
-            s.verify(&params)
-                .map_err(|e| anyhow!("live index state failed verification: {e}"))?;
-            Ok(*s)
-        }
+        IndexRead::Present(s) => verify_fetched_index(dir, &cli.slug, *s),
         IndexRead::Empty => bail!("the index exists but was never initialized"),
         IndexRead::Unfindable => bail!(
             "the node could not find the index; refusing to plan against an unknown state \
@@ -631,6 +633,27 @@ fn sync_one(
 }
 
 /// What the read established, for the curator to compare against the room.
+/// Returned by `room_refresh` when the sweep completed and published valid
+/// updates, but one or more individual rooms failed to read. Callers such as
+/// `atlas-crawler` can advance the refresh interval timer rather than retrying
+/// the whole sweep on every daemon tick.
+#[derive(Debug)]
+pub struct PartialRoomRefreshError {
+    pub failures: usize,
+}
+
+impl std::fmt::Display for PartialRoomRefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} room read(s) failed (a failed read never delists, and only marks an              entry unreachable once it has gone a day without a good read)",
+            self.failures
+        )
+    }
+}
+
+impl std::error::Error for PartialRoomRefreshError {}
+
 fn describe_read(d: &Decision) -> String {
     match d {
         Decision::Eligible(desc) => format!(
@@ -714,6 +737,29 @@ fn prepare_room_add_policy(
     }
 }
 
+fn check_expected_config_version(
+    owner: &VerifyingKey,
+    room: Option<&Vec<u8>>,
+    submitted: bool,
+    expected_cv: u32,
+) -> Result<()> {
+    match decision_for_submission(owner, room.cloned(), submitted) {
+        Decision::Eligible(ref desc) if desc.configuration_version == expected_cv => Ok(()),
+        Decision::Eligible(ref desc) => bail!(
+            "room {} configuration_version changed since inspection (expected {}, got {}); \
+             refusing to publish unrated metadata",
+            owner_b58(owner),
+            expected_cv,
+            desc.configuration_version
+        ),
+        Decision::Excluded(why, cv) => bail!(
+            "room {} is no longer eligible ({why}, config version {:?}); refusing to add",
+            owner_b58(owner),
+            cv
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn room_add(
     cli: &Cli,
@@ -754,31 +800,16 @@ pub async fn room_add(
         class: next_class(None, class, now)?,
         ext,
     };
-    let room = match state_file {
-        Some(p) => Some(read_state_file(p)?),
-        None => RoomReader::connect(cli, dir).await?.read(&owner).await?,
+    let (room, resolved_floor) = match state_file {
+        Some(p) => (Some(read_state_file(p)?), None),
+        None => {
+            let mut reader = RoomReader::connect(cli, dir).await?;
+            let floor = reader.resolved_floor;
+            (reader.read(&owner).await?, Some(floor))
+        }
     };
     if let Some(expected_cv) = expected_config_version {
-        let dec = decision_for_submission(&owner, room.clone(), submitted);
-        match dec {
-            Decision::Eligible(ref desc) if desc.configuration_version == expected_cv => {}
-            Decision::Eligible(ref desc) => {
-                bail!(
-                    "room {} configuration_version changed since inspection (expected {}, got {}); \
-                     refusing to publish unrated metadata",
-                    owner_b58(&owner),
-                    expected_cv,
-                    desc.configuration_version
-                );
-            }
-            Decision::Excluded(why, cv) => {
-                bail!(
-                    "room {} is no longer eligible ({why}, config version {:?}); refusing to add",
-                    owner_b58(&owner),
-                    cv
-                );
-            }
-        }
+        check_expected_config_version(&owner, room.as_ref(), submitted, expected_cv)?;
     }
     let (records, notes, read) = sync_one_with_policy(
         dir,
@@ -819,6 +850,15 @@ pub async fn room_add(
     if dry_run {
         println!("dry run: {} record(s) not sent", records.len());
         return Ok(());
+    }
+    if let Some(ref floor) = resolved_floor {
+        if !floor_is_current(dir, floor)? {
+            bail!(
+                "River's room-contract pointer floor advanced or was withdrawn while \
+                 room-add was running; refusing to publish records planned against a \
+                 superseded room contract."
+            );
+        }
     }
     let n = records.len();
     send_delta(cli, dir, records).await?;
@@ -906,60 +946,43 @@ fn entry_is_curator_submitted(index: &IndexState, owner: &VerifyingKey) -> bool 
     !saw_room
 }
 
-pub async fn room_refresh(
-    cli: &Cli,
+#[allow(clippy::too_many_arguments)]
+async fn room_refresh_with<FRead, FutRead, FSend, FutSend>(
     dir: &Path,
-    owner: Option<&str>,
-    state_file: Option<&PathBuf>,
+    index: &IndexState,
+    owners: &[VerifyingKey],
+    resolved_floor: Option<&PointerFloor>,
     dry_run: bool,
     force_delist: bool,
-) -> Result<()> {
-    let now = now_secs();
-    let index = require_index(cli, dir).await?;
-    let owners: Vec<VerifyingKey> = match owner {
-        Some(o) => vec![parse_owner(o).map_err(|e| anyhow!("{e}"))?],
-        None => {
-            if state_file.is_some() {
-                bail!("--state-file needs a single owner key");
-            }
-            let mut v: Vec<VerifyingKey> = index
-                .live_entries()
-                .filter_map(|e| owner_of_locator(&e.locator))
-                .collect();
-            v.sort_by_key(|k| k.to_bytes());
-            v.dedup();
-            v
-        }
-    };
+    now: u64,
+    mut read_room: FRead,
+    send_recs: FSend,
+) -> Result<()>
+where
+    FRead: FnMut(VerifyingKey) -> FutRead,
+    FutRead: std::future::Future<Output = Result<Option<Vec<u8>>>>,
+    FSend: FnOnce(Vec<SignedRecord>) -> FutSend,
+    FutSend: std::future::Future<Output = Result<()>>,
+{
     if owners.is_empty() {
         println!("0 room(s) checked, nothing to publish");
         return Ok(());
     }
-    // Resolve the pointer ONCE, before anything is planned. If it cannot be
-    // resolved the whole sweep aborts having signed nothing.
-    let mut reader = match state_file {
-        Some(_) => None,
-        None => Some(RoomReader::connect(cli, dir).await?),
-    };
     let mut all: Vec<SignedRecord> = Vec::new();
     let mut failures = 0usize;
-    for o in &owners {
-        let room = match (&mut reader, state_file) {
-            (_, Some(p)) => Some(read_state_file(p)?),
-            (Some(r), None) => match r.read(o).await {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("{}: read failed: {e:#}", owner_b58(o));
-                    failures += 1;
-                    None
-                }
-            },
-            (None, None) => unreachable!("a reader exists whenever there is no state file"),
+    for o in owners {
+        let room = match read_room(*o).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{}: read failed: {e:#}", owner_b58(o));
+                failures += 1;
+                None
+            }
         };
-        let submitted = entry_is_curator_submitted(&index, o);
+        let submitted = entry_is_curator_submitted(index, o);
         let (recs, notes, _read) = sync_one_with_submission(
             dir,
-            &index,
+            index,
             o,
             room,
             submitted,
@@ -997,8 +1020,8 @@ pub async fn room_refresh(
     } else if dry_run {
         println!("dry run: {} record(s) not sent", all.len());
     } else {
-        if let Some(ref r) = reader {
-            if !floor_is_current(dir, &r.resolved_floor)? {
+        if let Some(floor) = resolved_floor {
+            if !floor_is_current(dir, floor)? {
                 bail!(
                     "River's room-contract pointer floor advanced or was withdrawn while \
                      room-refresh was running; refusing to publish records planned against \
@@ -1007,16 +1030,72 @@ pub async fn room_refresh(
             }
         }
         let n = all.len();
-        send_delta(cli, dir, all).await?;
+        send_recs(all).await?;
         println!("published {n} record(s) across {} room(s)", owners.len());
     }
     if failures > 0 {
-        bail!(
-            "{failures} room read(s) failed (a failed read never delists, and only marks an \
-             entry unreachable once it has gone a day without a good read)"
-        );
+        return Err(PartialRoomRefreshError { failures }.into());
     }
     Ok(())
+}
+
+pub async fn room_refresh(
+    cli: &Cli,
+    dir: &Path,
+    owner: Option<&str>,
+    state_file: Option<&PathBuf>,
+    dry_run: bool,
+    force_delist: bool,
+) -> Result<()> {
+    let now = now_secs();
+    let index = require_index(cli, dir).await?;
+    let owners: Vec<VerifyingKey> = match owner {
+        Some(o) => vec![parse_owner(o).map_err(|e| anyhow!("{e}"))?],
+        None => {
+            if state_file.is_some() {
+                bail!("--state-file needs a single owner key");
+            }
+            let mut v: Vec<VerifyingKey> = index
+                .live_entries()
+                .filter_map(|e| owner_of_locator(&e.locator))
+                .collect();
+            v.sort_by_key(|k| k.to_bytes());
+            v.dedup();
+            v
+        }
+    };
+    // Resolve the pointer ONCE before planning so an unresolvable pointer aborts cleanly.
+    let reader = match (owners.is_empty(), state_file) {
+        (true, _) | (false, Some(_)) => None,
+        (false, None) => Some(RoomReader::connect(cli, dir).await?),
+    };
+    let resolved_floor = reader.as_ref().map(|r| r.resolved_floor);
+    let reader = tokio::sync::Mutex::new(reader);
+    room_refresh_with(
+        dir,
+        &index,
+        &owners,
+        resolved_floor.as_ref(),
+        dry_run,
+        force_delist,
+        now,
+        |o| {
+            let reader = &reader;
+            async move {
+                if let Some(p) = state_file {
+                    Ok(Some(read_state_file(p)?))
+                } else {
+                    let mut guard = reader.lock().await;
+                    let r = guard
+                        .as_mut()
+                        .expect("a reader exists whenever there is no state file");
+                    r.read(&o).await
+                }
+            }
+        },
+        |recs| send_delta(cli, dir, recs),
+    )
+    .await
 }
 
 fn hit_json(h: &RoomHit) -> serde_json::Value {
@@ -2577,5 +2656,313 @@ mod tests {
         assert_eq!(v["subject_id"], "subj-1");
         assert_eq!(v["index_version"], 7);
         assert_eq!(v["truncated"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn check_expected_config_version_and_verify_fetched_index_guards() {
+        use ed25519_dalek::Signer;
+        let dir = tmpdir("ecv-verify-guards");
+        let (mut state, params) = index_with_keys(&dir);
+        std::fs::write(dir.join("root.key"), [1u8; 32]).unwrap();
+
+        // 1. verify_fetched_index accepts valid state and rejects tampered/forged state.
+        verify_fetched_index(&dir, "test", state.clone()).unwrap();
+        let rogue_sk = SigningKey::from_bytes(&[99u8; 32]);
+        let rogue_body = atlas_common::RecordBody::Live(atlas_common::IndexEntry {
+            subject_id: atlas_common::SubjectId::random(),
+            version: 1,
+            kind: atlas_common::Kind::new(atlas_common::Kind::SITE),
+            title: "Forged".into(),
+            snippet: "s".into(),
+            tags: vec![],
+            locator: atlas_common::Locator::Freenet {
+                contract_id: "1".repeat(44),
+                path: String::new(),
+            },
+            featured: false,
+            added_at: 1,
+            class: None,
+            verified: None,
+            ext: None,
+        });
+        let rogue_rec = atlas_common::SignedRecord {
+            sig: atlas_common::sign(&rogue_body, &rogue_sk),
+            by: rogue_sk.verifying_key(),
+            body: rogue_body,
+        };
+        state
+            .records
+            .insert(rogue_rec.body.subject_id().clone(), rogue_rec);
+        let err = verify_fetched_index(&dir, "test", state).unwrap_err();
+        assert!(format!("{err:#}").contains("verification"), "{err:#}");
+
+        // 2. check_expected_config_version: match passes, mismatch errors, Excluded errors.
+        let make_room = |sk: &SigningKey, cv: u32, listed: Option<bool>| {
+            #[derive(Serialize)]
+            struct Policy {
+                listed: bool,
+            }
+            #[derive(Serialize)]
+            enum Sealed {
+                Public { value: Vec<u8> },
+            }
+            #[derive(Serialize)]
+            enum Privacy {
+                Public,
+            }
+            #[derive(Serialize)]
+            struct Display {
+                name: Sealed,
+            }
+            #[derive(Serialize)]
+            struct Cfg {
+                configuration_version: u32,
+                privacy_mode: Privacy,
+                display: Display,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                public_admission: Option<Policy>,
+            }
+            #[derive(Serialize)]
+            struct AuthCfg {
+                configuration: ciborium::Value,
+                signature: ed25519_dalek::Signature,
+            }
+            #[derive(Serialize)]
+            struct State {
+                configuration: AuthCfg,
+            }
+            let cfg = Cfg {
+                configuration_version: cv,
+                privacy_mode: Privacy::Public,
+                display: Display {
+                    name: Sealed::Public {
+                        value: b"Room".to_vec(),
+                    },
+                },
+                public_admission: listed.map(|l| Policy { listed: l }),
+            };
+            let val = ciborium::Value::serialized(&cfg).unwrap();
+            let mut signed = Vec::new();
+            ciborium::ser::into_writer(&val, &mut signed).unwrap();
+            let sig = sk.sign(&signed);
+            let mut out = Vec::new();
+            ciborium::ser::into_writer(
+                &State {
+                    configuration: AuthCfg {
+                        configuration: val,
+                        signature: sig,
+                    },
+                },
+                &mut out,
+            )
+            .unwrap();
+            out
+        };
+        let sk = SigningKey::from_bytes(&[12u8; 32]);
+        let vk = sk.verifying_key();
+        let bytes_v5 = make_room(&sk, 5, Some(true));
+        check_expected_config_version(&vk, Some(&bytes_v5), false, 5).unwrap();
+
+        let err_mismatch =
+            check_expected_config_version(&vk, Some(&bytes_v5), false, 4).unwrap_err();
+        assert!(
+            format!("{err_mismatch:#}").contains("configuration_version changed"),
+            "{err_mismatch:#}"
+        );
+
+        let bytes_unlisted = make_room(&sk, 5, Some(false));
+        let err_excl =
+            check_expected_config_version(&vk, Some(&bytes_unlisted), false, 5).unwrap_err();
+        assert!(
+            format!("{err_excl:#}").contains("no longer eligible"),
+            "{err_excl:#}"
+        );
+        let _ = params;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_refresh_with_covers_empty_floor_advance_and_partial_read_failures() {
+        use ed25519_dalek::Signer;
+        let dir = tmpdir("refresh-with-cases");
+        let (mut state, params) = index_with_keys(&dir);
+        let make_room = |sk: &SigningKey, cv: u32, name: &[u8], listed: Option<bool>| {
+            #[derive(Serialize)]
+            struct Policy {
+                listed: bool,
+            }
+            #[derive(Serialize)]
+            enum Sealed {
+                Public { value: Vec<u8> },
+            }
+            #[derive(Serialize)]
+            enum Privacy {
+                Public,
+            }
+            #[derive(Serialize)]
+            struct Display {
+                name: Sealed,
+            }
+            #[derive(Serialize)]
+            struct Cfg {
+                configuration_version: u32,
+                privacy_mode: Privacy,
+                display: Display,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                public_admission: Option<Policy>,
+            }
+            #[derive(Serialize)]
+            struct AuthCfg {
+                configuration: ciborium::Value,
+                signature: ed25519_dalek::Signature,
+            }
+            #[derive(Serialize)]
+            struct State {
+                configuration: AuthCfg,
+            }
+            let cfg = Cfg {
+                configuration_version: cv,
+                privacy_mode: Privacy::Public,
+                display: Display {
+                    name: Sealed::Public {
+                        value: name.to_vec(),
+                    },
+                },
+                public_admission: listed.map(|l| Policy { listed: l }),
+            };
+            let val = ciborium::Value::serialized(&cfg).unwrap();
+            let mut signed = Vec::new();
+            ciborium::ser::into_writer(&val, &mut signed).unwrap();
+            let sig = sk.sign(&signed);
+            let mut out = Vec::new();
+            ciborium::ser::into_writer(
+                &State {
+                    configuration: AuthCfg {
+                        configuration: val,
+                        signature: sig,
+                    },
+                },
+                &mut out,
+            )
+            .unwrap();
+            out
+        };
+
+        let sk1 = SigningKey::from_bytes(&[41u8; 32]);
+        let vk1 = sk1.verifying_key();
+        let sk2 = SigningKey::from_bytes(&[42u8; 32]);
+        let vk2 = sk2.verifying_key();
+        for (sk, vk, name) in [
+            (&sk1, &vk1, b"One".as_slice()),
+            (&sk2, &vk2, b"Two".as_slice()),
+        ] {
+            let b = make_room(sk, 1, name, Some(true));
+            let (recs, _, _) = sync_one_with_submission(
+                &dir,
+                &state,
+                vk,
+                Some(b),
+                true,
+                None,
+                &MintOptions::default(),
+                100,
+            )
+            .unwrap();
+            state
+                .apply_delta(
+                    &atlas_common::IndexDelta {
+                        key_auth: None,
+                        records: recs,
+                        apps: None,
+                    },
+                    &params,
+                )
+                .unwrap();
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        // 1. Empty owners returns Ok(()) without sending.
+        rt.block_on(room_refresh_with(
+            &dir,
+            &state,
+            &[],
+            None,
+            false,
+            false,
+            200,
+            |_| async { unreachable!() },
+            |_| async { panic!("empty owners must not send") },
+        ))
+        .unwrap();
+
+        // 2. Mid-sweep floor advance aborts BEFORE send_recs.
+        let floor1 = PointerFloor::at(1, [1u8; 32]).unwrap();
+        let floor2 = PointerFloor::at(2, [2u8; 32]).unwrap();
+        save_floor(&dir, &floor1).unwrap();
+        let b1_renamed = make_room(&sk1, 2, b"One Renamed", Some(true));
+        let b2_same = make_room(&sk2, 1, b"Two", Some(true));
+        let err_floor = rt
+            .block_on(room_refresh_with(
+                &dir,
+                &state,
+                &[vk1, vk2],
+                Some(&floor1),
+                false,
+                false,
+                200,
+                |o| {
+                    let out = if o == vk1 {
+                        // Advance disk floor mid-sweep!
+                        save_floor(&dir, &floor2).unwrap();
+                        b1_renamed.clone()
+                    } else {
+                        b2_same.clone()
+                    };
+                    async move { Ok(Some(out)) }
+                },
+                |_| async { panic!("stale floor must abort before send_recs") },
+            ))
+            .unwrap_err();
+        assert!(format!("{err_floor:#}").contains("pointer floor advanced"));
+
+        // 3. Partial read failure (vk2 fails to read, vk1 has valid update):
+        //    send_recs STILL receives vk1's update, AND PartialRoomRefreshError is returned!
+        let mut sent_batches: Vec<Vec<SignedRecord>> = Vec::new();
+        let err_partial = rt
+            .block_on(room_refresh_with(
+                &dir,
+                &state,
+                &[vk1, vk2],
+                Some(&floor2),
+                false,
+                false,
+                200,
+                |o| {
+                    let is_1 = o == vk1;
+                    let b = b1_renamed.clone();
+                    async move {
+                        if is_1 {
+                            Ok(Some(b))
+                        } else {
+                            Err(anyhow!("node timeout"))
+                        }
+                    }
+                },
+                |recs| {
+                    sent_batches.push(recs);
+                    async { Ok(()) }
+                },
+            ))
+            .unwrap_err();
+        assert!(err_partial
+            .downcast_ref::<PartialRoomRefreshError>()
+            .is_some());
+        assert_eq!(sent_batches.len(), 1);
+        assert_eq!(sent_batches[0].len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
