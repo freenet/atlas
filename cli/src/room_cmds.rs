@@ -646,7 +646,7 @@ impl std::fmt::Display for PartialRoomRefreshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} room read(s) failed (a failed read never delists, and only marks an              entry unreachable once it has gone a day without a good read)",
+            "{} room read(s) failed (a failed read never delists, and only marks an entry unreachable once it has gone a day without a good read)",
             self.failures
         )
     }

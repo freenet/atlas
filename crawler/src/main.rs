@@ -3646,7 +3646,7 @@ fn run_once(
                 captured += room_summary.links_captured;
                 if room_summary.rooms_seen > 0 {
                     eprintln!(
-                        "room monitor: {} room(s) ({} quiet, {} interval, {} checked,                          {} delisted, {} flagged, {} excluded, {} inconclusive):                          {} link(s) captured, {} capped",
+ "room monitor: {} room(s) ({} quiet, {} interval, {} checked, {} delisted, {} flagged, {} excluded, {} inconclusive): {} link(s) captured, {} capped",
                         room_summary.rooms_seen,
                         room_summary.quiet_skipped,
                         room_summary.interval_skipped,

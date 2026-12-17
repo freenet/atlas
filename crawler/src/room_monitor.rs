@@ -1496,7 +1496,7 @@ where
                 let flag_reason = format!("removal cap reached ({removal_limit}): {reason}");
                 if !decisions.record(&e.locator, Outcome::FlaggedOnRecheck, &flag_reason, now) {
                     eprintln!(
-                        "  room monitor: {} hit removal cap ({removal_limit}) but decision log                          is unwritable; leaving unflagged to retry",
+                        "  room monitor: {} hit removal cap ({removal_limit}) but decision log is unwritable; leaving unflagged to retry",
                         e.locator
                     );
                     monitor.record_attempted(&e.locator, now);
@@ -1570,7 +1570,7 @@ where
                 );
                 if !decisions.record(&e.locator, Outcome::FlaggedOnRecheck, &reason, now) {
                     eprintln!(
-                        "  room monitor: {} ({}) is not general but decision log is unwritable;                          leaving unflagged to retry",
+                        "  room monitor: {} ({}) is not general but decision log is unwritable; leaving unflagged to retry",
                         e.locator, e.subject_id
                     );
                     monitor.record_attempted(&e.locator, now);
@@ -1785,7 +1785,7 @@ where
                                     monitor.next_content_failure_count(&e.locator, &current_fp);
                                 if next_count >= MAX_ROOM_CONTENT_FAILURES {
                                     let reason = format!(
-                                        "room safety check failed {next_count} times on unchanged                                          content ({err:#}); stopped retrying until content changes"
+                                        "room safety check failed {next_count} times on unchanged content ({err:#}); stopped retrying until content changes"
                                     );
                                     if decisions.record(
                                         &e.locator,
@@ -1803,7 +1803,7 @@ where
                                         summary.flagged += 1;
                                     } else {
                                         eprintln!(
-                                            "  room monitor: {} reached {next_count} content                                              failures but decision log is unwritable; leaving                                              unflagged to retry",
+                                            "  room monitor: {} reached {next_count} content failures but decision log is unwritable; leaving unflagged to retry",
                                             e.locator
                                         );
                                         monitor.record_attempted(&e.locator, now);
@@ -1818,7 +1818,7 @@ where
                                     );
                                     monitor.save();
                                     eprintln!(
-                                        "  room monitor: {} safety recheck failed ({count}/{},                                          backing off): {err:#}",
+                                        "  room monitor: {} safety recheck failed ({count}/{}, backing off): {err:#}",
                                         e.locator, MAX_ROOM_CONTENT_FAILURES
                                     );
                                     summary.inconclusive += 1;
@@ -1834,7 +1834,7 @@ where
                     let next_count = monitor.next_content_failure_count(&e.locator, &current_fp);
                     if next_count >= MAX_ROOM_CONTENT_FAILURES {
                         let reason = format!(
-                            "room safety check returned no assessment {next_count} times on unchanged                              content; stopped retrying until content changes"
+                            "room safety check returned no assessment {next_count} times on unchanged content; stopped retrying until content changes"
                         );
                         if decisions.record(&e.locator, Outcome::FlaggedOnRecheck, &reason, now) {
                             eprintln!("warn: room monitor: {}: {reason}", e.locator);
@@ -1843,7 +1843,7 @@ where
                             summary.flagged += 1;
                         } else {
                             eprintln!(
-                                "  room monitor: {} missing assessment {next_count} times but                                  decision log is unwritable; leaving unflagged to retry",
+                                "  room monitor: {} missing assessment {next_count} times but decision log is unwritable; leaving unflagged to retry",
                                 e.locator
                             );
                             monitor.record_attempted(&e.locator, now);
@@ -1854,7 +1854,7 @@ where
                         let count = monitor.record_content_failure(&e.locator, &current_fp, now);
                         monitor.save();
                         eprintln!(
-                            "  room monitor: {} missing safety assessment ({count}/{},                              backing off); leaving unverified",
+                            "  room monitor: {} missing safety assessment ({count}/{}, backing off); leaving unverified",
                             e.locator, MAX_ROOM_CONTENT_FAILURES
                         );
                         summary.inconclusive += 1;
@@ -1900,10 +1900,10 @@ where
                 // messages were dropped by the inspection window: never vouch
                 // links or auto-reclassify an incomplete room snapshot.
                 let reason =
-                    "room snapshot truncated (more visible messages than inspection window);                      skipping link vouching and auto-reclassification";
+                    "room snapshot truncated (more visible messages than inspection window); skipping link vouching and auto-reclassification";
                 if !decisions.record(&e.locator, Outcome::FlaggedOnRecheck, reason, now) {
                     eprintln!(
-                        "  room monitor: {} snapshot truncated but decision log is unwritable;                          leaving unflagged to retry",
+                        "  room monitor: {} snapshot truncated but decision log is unwritable; leaving unflagged to retry",
                         e.locator
                     );
                     monitor.record_attempted(&e.locator, now);
