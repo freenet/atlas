@@ -193,9 +193,10 @@ pub struct CrawlerRoomSnapshot {
     /// Author `MemberId` corresponding 1:1 with `messages` when present in the
     /// room state, used for per-member fairness inside a room's daily link cap.
     pub message_authors: Vec<Option<i64>>,
-    /// True when the room exceeded River's default visibility bounds (more than
-    /// 100 visible messages, a description/message exceeding 1,000 bytes, or an
-    /// unreadable message entry) and text could not be represented in full.
+    /// True when the room exceeded inspection bounds (more than
+    /// [`MAX_MESSAGES_READ`](crate::view::MAX_MESSAGES_READ) visible messages,
+    /// a description/message exceeding 1,000 bytes, or an unreadable message
+    /// entry) and text could not be represented in full.
     pub truncated: bool,
 }
 

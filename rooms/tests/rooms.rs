@@ -2127,7 +2127,7 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
     assert!(!snap.text.contains("ORPHAN_EDIT_SHOULD_NOT_APPEAR"));
     assert!(!snap.text.contains("EDITED_THEN_DELETED_B"));
 
-    // 4. Default River bounds (100 messages of 900 bytes each) do NOT truncate.
+    // 4. River-default 100-message room (100 messages of 900 bytes each) does NOT truncate.
     let body_900 = "x".repeat(900);
     let msgs_100: Vec<AuthMsg> = (0..100u32)
         .map(|i| {
@@ -2151,8 +2151,36 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
     assert_eq!(snap_100.messages.len(), 100);
     assert!(!snap_100.truncated);
 
-    // 5. Exceeding 100 messages drops the OLDEST messages and sets `truncated = true`.
-    let msgs_101: Vec<AuthMsg> = (0..101u32)
+    // 5. Exactly MAX_MESSAGES_READ visible messages do NOT truncate, while
+    //    MAX_MESSAGES_READ + 1 drops the OLDEST message and sets `truncated = true`.
+    let cap = atlas_rooms::view::MAX_MESSAGES_READ;
+    let msgs_at_cap: Vec<AuthMsg> = (0..cap)
+        .map(|i| {
+            wrap(
+                i as i64,
+                format!("sig-cap-{i}").into_bytes(),
+                1,
+                cbor(&TextMsg {
+                    text: &format!("cap-{i}"),
+                }),
+            )
+        })
+        .collect();
+    let state_at_cap = cbor(&RichState {
+        configuration: Auth {
+            configuration: cfg.clone(),
+            signature: sig,
+        },
+        recent_messages: MsgsWrap {
+            messages: msgs_at_cap,
+        },
+    });
+    let (_, snap_at_cap) = inspect_for_crawler_with_submission(&vk, &state_at_cap, false);
+    let snap_at_cap = snap_at_cap.expect("at-cap snapshot");
+    assert_eq!(snap_at_cap.messages.len(), cap);
+    assert!(!snap_at_cap.truncated);
+
+    let msgs_over_cap: Vec<AuthMsg> = (0..=cap)
         .map(|i| {
             wrap(
                 i as i64,
@@ -2164,26 +2192,28 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
             )
         })
         .collect();
-    let state_101 = cbor(&RichState {
+    let state_over_cap = cbor(&RichState {
         configuration: Auth {
             configuration: cfg.clone(),
             signature: sig,
         },
-        recent_messages: MsgsWrap { messages: msgs_101 },
+        recent_messages: MsgsWrap {
+            messages: msgs_over_cap,
+        },
     });
-    let (_, snap_101) = inspect_for_crawler_with_submission(&vk, &state_101, false);
-    let snap_101 = snap_101.expect("101-msg snapshot");
-    assert_eq!(snap_101.messages.len(), 100);
-    assert_eq!(snap_101.messages[0], "msg-1");
-    assert_eq!(snap_101.messages[99], "msg-100");
-    assert!(snap_101.truncated);
+    let (_, snap_over_cap) = inspect_for_crawler_with_submission(&vk, &state_over_cap, false);
+    let snap_over_cap = snap_over_cap.expect("over-cap snapshot");
+    assert_eq!(snap_over_cap.messages.len(), cap);
+    assert_eq!(snap_over_cap.messages[0], "msg-1");
+    assert_eq!(snap_over_cap.messages[cap - 1], format!("msg-{cap}"));
+    assert!(snap_over_cap.truncated);
 
-    // 5b. 101 base messages + 1 same-author delete -> 100 visible messages, NOT truncated.
-    let mut msgs_101_del: Vec<AuthMsg> = (0..101u32)
+    // 5b. MAX_MESSAGES_READ + 1 base messages + 1 same-author delete -> MAX_MESSAGES_READ visible, NOT truncated.
+    let mut msgs_cap_del: Vec<AuthMsg> = (0..=cap)
         .map(|i| {
             wrap(
                 i as i64,
-                format!("sig-del101-{i}").into_bytes(),
+                format!("sig-delcap-{i}").into_bytes(),
                 1,
                 cbor(&TextMsg {
                     text: &format!("kept-{i}"),
@@ -2191,12 +2221,12 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
             )
         })
         .collect();
-    let del0_id = b"sig-del101-0"
+    let del0_id = b"sig-delcap-0"
         .iter()
         .fold(0i64, |h, &b| h.wrapping_mul(31).wrapping_add(b as i64));
-    msgs_101_del.push(wrap(
+    msgs_cap_del.push(wrap(
         0,
-        b"sig-del101-action".to_vec(),
+        b"sig-delcap-action".to_vec(),
         2,
         cbor(&ActionMsg {
             action_type: 2,
@@ -2204,20 +2234,20 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
             payload: vec![],
         }),
     ));
-    let state_101_del = cbor(&RichState {
+    let state_cap_del = cbor(&RichState {
         configuration: Auth {
             configuration: cfg.clone(),
             signature: sig,
         },
         recent_messages: MsgsWrap {
-            messages: msgs_101_del,
+            messages: msgs_cap_del,
         },
     });
-    let (_, snap_101_del) = inspect_for_crawler_with_submission(&vk, &state_101_del, false);
-    let snap_101_del = snap_101_del.expect("101-with-delete snapshot");
-    assert_eq!(snap_101_del.messages.len(), 100);
-    assert_eq!(snap_101_del.messages[0], "kept-1");
-    assert!(!snap_101_del.truncated);
+    let (_, snap_cap_del) = inspect_for_crawler_with_submission(&vk, &state_cap_del, false);
+    let snap_cap_del = snap_cap_del.expect("cap-with-delete snapshot");
+    assert_eq!(snap_cap_del.messages.len(), cap);
+    assert_eq!(snap_cap_del.messages[0], "kept-1");
+    assert!(!snap_cap_del.truncated);
 
     let body_1050 = "y".repeat(1_050);
     let state_long_msg = cbor(&RichState {
@@ -2237,6 +2267,202 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
     let (_, snap_long) = inspect_for_crawler_with_submission(&vk, &state_long_msg, false);
     let snap_long = snap_long.expect("long-msg snapshot");
     assert!(snap_long.truncated);
+}
+
+#[test]
+fn inspect_allows_rooms_configured_above_100_messages_such_as_river_lobby() {
+    use atlas_rooms::eligibility::inspect_for_crawler_with_submission;
+
+    #[derive(Serialize)]
+    struct TextMsg<'a> {
+        text: &'a str,
+    }
+    #[derive(Serialize)]
+    struct ReplyMsg<'a> {
+        text: &'a str,
+        target_author_name: &'a str,
+        target_content_preview: &'a str,
+    }
+    #[derive(Serialize)]
+    struct ActionMsg {
+        action_type: u32,
+        target: i64,
+        payload: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    struct EventMsg {
+        event_type: u32,
+    }
+    #[derive(Serialize)]
+    struct PubContent {
+        content_type: u32,
+        data: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    enum ContentWrap {
+        Public(PubContent),
+    }
+    #[derive(Serialize)]
+    struct MsgInner {
+        author: i64,
+        content: ContentWrap,
+    }
+    #[derive(Serialize)]
+    struct AuthMsg {
+        message: MsgInner,
+        signature: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    struct MsgsWrap {
+        messages: Vec<AuthMsg>,
+    }
+    #[derive(Serialize)]
+    struct RichState {
+        configuration: Auth,
+        recent_messages: MsgsWrap,
+    }
+
+    fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(v, &mut out).unwrap();
+        out
+    }
+
+    let sk = SigningKey::from_bytes(&[193u8; 32]);
+    let vk = sk.verifying_key();
+    let desc_635 = "d".repeat(635);
+    let mut room_cfg = cfg(
+        4,
+        Pm::Public,
+        public_text("River Lobby"),
+        Some(public_text(&desc_635)),
+    );
+    room_cfg.max_recent_messages = 200;
+    room_cfg.max_room_description = 640;
+    room_cfg.public_admission = Some(Policy { listed: true });
+    let mut signed = Vec::new();
+    ciborium::ser::into_writer(&room_cfg, &mut signed).unwrap();
+    let sig = sk.sign(&signed);
+
+    // Mirror River Lobby's live shape: 135 text + 24 reply = 159 visible messages,
+    // plus 23 reaction actions and 3 system events = 185 raw entries.
+    let mut messages = Vec::new();
+    for i in 0..135u32 {
+        messages.push(AuthMsg {
+            message: MsgInner {
+                author: (i % 7) as i64 + 1,
+                content: ContentWrap::Public(PubContent {
+                    content_type: 1,
+                    data: cbor(&TextMsg {
+                        text: &format!("lobby-msg-{i}"),
+                    }),
+                }),
+            },
+            signature: format!("sig-text-{i}").into_bytes(),
+        });
+    }
+    for i in 0..24u32 {
+        messages.push(AuthMsg {
+            message: MsgInner {
+                author: (i % 5) as i64 + 10,
+                content: ContentWrap::Public(PubContent {
+                    content_type: 3,
+                    data: cbor(&ReplyMsg {
+                        text: &format!("lobby-reply-{i}"),
+                        target_author_name: "Someone",
+                        target_content_preview: "QUOTE_NEVER_READ",
+                    }),
+                }),
+            },
+            signature: format!("sig-reply-{i}").into_bytes(),
+        });
+    }
+    for i in 0..23u32 {
+        messages.push(AuthMsg {
+            message: MsgInner {
+                author: 99,
+                content: ContentWrap::Public(PubContent {
+                    content_type: 2,
+                    data: cbor(&ActionMsg {
+                        action_type: 3,
+                        target: i as i64 + 1,
+                        payload: vec![],
+                    }),
+                }),
+            },
+            signature: format!("sig-react-{i}").into_bytes(),
+        });
+    }
+    for i in 0..3u32 {
+        messages.push(AuthMsg {
+            message: MsgInner {
+                author: 1,
+                content: ContentWrap::Public(PubContent {
+                    content_type: 4,
+                    data: cbor(&EventMsg { event_type: i }),
+                }),
+            },
+            signature: format!("sig-event-{i}").into_bytes(),
+        });
+    }
+
+    let state = cbor(&RichState {
+        configuration: Auth {
+            configuration: room_cfg.clone(),
+            signature: sig,
+        },
+        recent_messages: MsgsWrap { messages },
+    });
+    let (dec, snap) = inspect_for_crawler_with_submission(&vk, &state, true);
+    assert!(matches!(dec, Decision::Eligible(_)));
+    let snap = snap.expect("River Lobby snapshot");
+    assert!(
+        !snap.truncated,
+        "room with 159 visible messages (max_recent_messages=200) must not truncate"
+    );
+    assert_eq!(snap.messages.len(), 159);
+    assert_eq!(snap.messages[0], "lobby-msg-0");
+    assert_eq!(snap.messages[158], "lobby-reply-23");
+    assert!(!snap.text.contains("QUOTE_NEVER_READ"));
+
+    // Also pin the room's full configured capacity (200 visible messages) so
+    // lowering MAX_MESSAGES_READ below 200 fails even before Lobby hits 200.
+    const {
+        assert!(
+            atlas_rooms::view::MAX_MESSAGES_READ >= 200,
+            "MAX_MESSAGES_READ must cover River Lobby's configured 200-message window"
+        );
+    }
+    let full_msgs: Vec<AuthMsg> = (0..200u32)
+        .map(|i| AuthMsg {
+            message: MsgInner {
+                author: (i as i64) + 10,
+                content: ContentWrap::Public(PubContent {
+                    content_type: 1,
+                    data: cbor(&TextMsg {
+                        text: &format!("lobby-full-{i}"),
+                    }),
+                }),
+            },
+            signature: format!("sig-full-{i}").into_bytes(),
+        })
+        .collect();
+    let full_state = cbor(&RichState {
+        configuration: Auth {
+            configuration: room_cfg,
+            signature: sig,
+        },
+        recent_messages: MsgsWrap {
+            messages: full_msgs,
+        },
+    });
+    let (dec_full, snap_full) = inspect_for_crawler_with_submission(&vk, &full_state, true);
+    assert!(matches!(dec_full, Decision::Eligible(_)));
+    let snap_full = snap_full.expect("full 200-message River Lobby snapshot");
+    assert!(!snap_full.truncated);
+    assert_eq!(snap_full.messages.len(), 200);
+    assert_eq!(snap_full.messages[0], "lobby-full-0");
+    assert_eq!(snap_full.messages[199], "lobby-full-199");
 }
 
 #[test]

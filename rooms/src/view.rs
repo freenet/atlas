@@ -223,6 +223,22 @@ pub(crate) struct PublicMessagesView {
     pub truncated: bool,
 }
 
+/// Maximum number of visible public messages retained from a room's
+/// `recent_messages` during crawler inspection.
+///
+/// Sized well above River's default `Configuration::max_recent_messages` (100)
+/// so owner-configured larger windows (such as River Lobby's 200) are read in
+/// full instead of failing closed as truncated; `crawler` already splits long
+/// snapshots into `LLM_TEXT_CHARS` chunks.
+///
+/// Note that Pass 1 still decodes the room's `recent_messages` array before
+/// this cap trims the oldest visible entries, so `MAX_MESSAGES_READ` bounds
+/// snapshot output size and LLM chunk count rather than decode memory. Worst
+/// case (1,000 messages of 1,000 bytes) is ~1 MB (~170+ `LLM_TEXT_CHARS`
+/// chunks), still gated per request by `--max`, `--daily-max`, and
+/// `--monthly-max`.
+pub const MAX_MESSAGES_READ: usize = 1_000;
+
 /// Extract recent plaintext message bodies from an already-verified public room
 /// state, matching River's two-pass `rebuild_actions_state` projection. Private
 /// messages and unvalidated reply quote fields (`target_author_name`,
@@ -233,9 +249,6 @@ pub(crate) struct PublicMessagesView {
 /// and `ACTION_TYPE_DELETE` (2) in message order; cross-author edits/deletes
 /// are ignored, matching River's display logic.
 pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
-    // Match River's default `Configuration::max_recent_messages` (100) so
-    // default-configured rooms never drop visible messages from safety checks.
-    const MAX_MESSAGES_READ: usize = 100;
     #[derive(Deserialize)]
     struct RecentMessagesOnly {
         #[serde(default)]
