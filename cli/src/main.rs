@@ -210,7 +210,7 @@ impl EntryEdits {
     }
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum Cmd {
     /// Generate the root and online signing keys.
     Keygen,
@@ -367,6 +367,11 @@ enum Cmd {
         /// opt-in (used by `atlas-crawler` auto-discovery).
         #[arg(long)]
         require_listed: bool,
+        /// Refuse to publish unless the fetched room state's signed
+        /// `configuration_version` equals this value (binds automated admission
+        /// to the exact configuration version safety-rated by `room-inspect`).
+        #[arg(long)]
+        expected_config_version: Option<u32>,
         /// Print what would be published without sending it.
         #[arg(long)]
         dry_run: bool,
@@ -380,6 +385,10 @@ enum Cmd {
         owner: String,
         #[arg(long)]
         state_file: Option<PathBuf>,
+        /// Also inspect rooms that are already indexed (used for ongoing
+        /// content-safety rechecks and link discovery).
+        #[arg(long)]
+        include_indexed: bool,
         #[arg(long)]
         json: bool,
     },
@@ -504,8 +513,27 @@ struct WebContainerMetadata {
     signature: Signature,
 }
 
+/// Exit code returned by `atlasctl room-refresh` when the sweep completed
+/// (pointer resolved, index verified, updates published) but one or more
+/// individual room reads failed.
+const EXIT_PARTIAL_ROOM_REFRESH: i32 = 3;
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Err(err) = run_cli().await {
+        if err
+            .downcast_ref::<room_cmds::PartialRoomRefreshError>()
+            .is_some()
+        {
+            eprintln!("Error: {err:#}");
+            std::process::exit(EXIT_PARTIAL_ROOM_REFRESH);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let dir = resolve_key_dir(&cli.key_dir);
     match &cli.cmd {
@@ -577,6 +605,7 @@ async fn main() -> Result<()> {
             tags,
             featured,
             require_listed,
+            expected_config_version,
             dry_run,
             class,
         } => {
@@ -590,6 +619,7 @@ async fn main() -> Result<()> {
                 tags,
                 *featured,
                 *require_listed,
+                *expected_config_version,
                 *dry_run,
                 class,
             )
@@ -598,8 +628,19 @@ async fn main() -> Result<()> {
         Cmd::RoomInspect {
             owner,
             state_file,
+            include_indexed,
             json,
-        } => room_cmds::room_inspect(&cli, &dir, owner, state_file.as_ref(), *json).await,
+        } => {
+            room_cmds::room_inspect(
+                &cli,
+                &dir,
+                owner,
+                state_file.as_ref(),
+                *include_indexed,
+                *json,
+            )
+            .await
+        }
         Cmd::RoomRefresh {
             owner,
             state_file,
@@ -2214,13 +2255,16 @@ async fn apps(cli: &Cli, dir: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn params_bytes(dir: &Path, slug: &str) -> Result<Vec<u8>> {
+pub(crate) fn index_params(dir: &Path, slug: &str) -> Result<IndexParams> {
     let root = load_key(&dir.join("root.key"))?;
     Ok(IndexParams {
         root_vk: root.verifying_key(),
         slug: slug.to_string(),
-    }
-    .to_bytes())
+    })
+}
+
+fn params_bytes(dir: &Path, slug: &str) -> Result<Vec<u8>> {
+    Ok(index_params(dir, slug)?.to_bytes())
 }
 
 // --- helpers ---
@@ -3870,5 +3914,38 @@ mod tests {
         assert_eq!(c.volatility, Volatility::new(Volatility::FEED));
         assert_eq!(c.classifier, 9);
         assert_eq!(c.classified_at, 42);
+    }
+
+    #[test]
+    fn cli_parses_room_inspect_include_indexed_and_room_add_expected_config_version() {
+        let insp = Cli::try_parse_from([
+            "atlasctl",
+            "room-inspect",
+            "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK",
+            "--include-indexed",
+        ])
+        .unwrap();
+        match insp.cmd {
+            Cmd::RoomInspect {
+                include_indexed, ..
+            } => assert!(include_indexed),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let add = Cli::try_parse_from([
+            "atlasctl",
+            "room-add",
+            "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK",
+            "--expected-config-version",
+            "7",
+        ])
+        .unwrap();
+        match add.cmd {
+            Cmd::RoomAdd {
+                expected_config_version,
+                ..
+            } => assert_eq!(expected_config_version, Some(7)),
+            other => panic!("unexpected cmd: {other:?}"),
+        }
     }
 }
