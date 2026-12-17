@@ -13,6 +13,7 @@ path = "src/main.rs"
 # Read-only access to the river-mirror SQLite replica (see `mirror.rs`).
 rusqlite = { version = "0.32", features = ["bundled"] }
 anyhow = "1"
+blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { workspace = true }

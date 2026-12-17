@@ -93,8 +93,11 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
   a FIRST `room-add` has nothing to compare against. `room-add` prints the
   owner-signed configuration version and privacy mode it read: the curator
   checks them against the room before publishing.
-- **One run at a time.** Concurrent `atlasctl` runs against one key directory
-  are not supported; the floor file is not locked.
+- **Serialized floor updates and withdrawal persistence.** `atlasctl` takes an
+  exclusive advisory lock (`river_room_pointer_floor.json.lock`) around pointer
+  floor updates, enforces monotonic floor progression (refusing to overwrite a
+  newer or withdrawn floor), and persists a signed `Withdrawn` floor before
+  returning the unavailable error.
 - **A sweep delists at most a fifth of the rooms, with a floor of 3,** unless
   `--force-delist` is passed, because a River configuration change this reader
   cannot parse delists every room it touches (fail closed). The floor means an
@@ -106,8 +109,47 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
   always delists; for crawler-added opt-in rooms (`--require-listed`,
   `ext.sb = "o"`), `listed == None` also delists on `room-refresh`. The golden
   fixtures fail if the field name changes.
-- **Nothing schedules `room-refresh`** ([#88](https://github.com/freenet/atlas/issues/88)),
-  so a room that goes private stays listed until someone runs it.
+- **Scheduled `room-refresh` and ongoing room monitoring.** All `atlas-crawler`
+  writer modes share an exclusive state lock (`crawler.lock`) in the state
+  directory. Normal/daemon `atlas-crawler` passes (unless `--no-room-monitor` is
+  passed, defaulting `--room-monitor-interval` to 3600s) and standalone
+  `atlas-crawler --room-monitor` (defaulting `--room-monitor-interval` to 0s and
+  also refusing to run while `atlas-crawler.service` is active) run
+  `atlasctl room-refresh` on that cadence and monitor every currently indexed
+  `[Room]` entry (both curator-submitted and opt-in) via
+  `atlasctl room-inspect --include-indexed`:
+  - Inspection uses a two-pass River edit/delete projection matching River's
+    default 100-message / 1,000-byte window. Snapshots that overflow those bounds
+    are marked `truncated`: Phase 2 refuses to auto-index truncated snapshots and
+    the monitor flags them for curator review rather than vouching links or
+    auto-reclassifying.
+  - Quiet, non-truncated rooms whose full-snapshot BLAKE3 fingerprint is
+    unchanged spend zero LLM tokens.
+  - Rooms with new messages (or an opt-in room whose `class` was cleared after a
+    rename) are safety-checked across the full snapshot (including long headers)
+    in chunks with per-chunk budget reservation/settlement and saved chunk
+    progress, using a dedicated per-pass `--room-monitor-max` budget (sharing
+    `--daily-max` and `--monthly-max`) and fair least-recently-attempted
+    rotation.
+  - Rooms failing the general-audience safety gate are delisted (with
+    subject/version precondition checks and live-index tombstone verification)
+    and placed under a timed refusal cooldown (default 30 days, stored in
+    `crawler-room-monitor.txt` rather than permanent `crawler-seen.txt`; a
+    curator can still override with `atlasctl room-add` or
+    `atlas-crawler --forget`), capped at `--room-monitor-max-removals` per pass
+    (default `max(1, 20% of indexed rooms)`) so excess failures are flagged once
+    per snapshot for curator review rather than triggering a mass wipe. Rooms
+    already published as non-general are flagged once per version for curator
+    review rather than auto-tombstoned. Repeated content-dependent classifier
+    failures on unchanged content back off and flag the room instead of
+    re-billing every pass.
+  - Healthy verified rooms contribute `?room=` and `open#` discovery links in
+    per-member round-robin order under a per-room rolling 24h
+    `--room-daily-cap` (default 8) that only counts genuinely new candidates and
+    commits cap debits only after the pending queue is persisted. All safety
+    checks and link extraction are gated on the same strict River room signature
+    and privacy-gate verification (`verify_strict`), and rooms with unverified
+    or inconclusive safety checks never vouch links.
 
 ```bash
 atlasctl room-add <owner-key> --landing general --tags rust,chat \
@@ -119,11 +161,11 @@ atlasctl rooms [query] [--tag t] [--json] [--only-live] [--all]
 
 For room links to map and resolve in the UI, the `river` app must be registered
 with link template `/?room={resource}{path}` (`atlasctl app-set --app river ...`;
-tracked in [#86](https://github.com/freenet/atlas/issues/86)). Crawler-added
-rooms receive a one-time safety rating at add time (periodic content re-rating
-and scheduled `room-refresh` remain tracked under
-[#84](https://github.com/freenet/atlas/issues/84) and
-[#88](https://github.com/freenet/atlas/issues/88)); manual `room-add` entries
+tracked in [#86](https://github.com/freenet/atlas/issues/86)). `atlas-crawler` runs `atlasctl room-refresh` and ongoing room-content safety
+rechecks on the configured `--room-monitor-interval` cadence (default 3600s in
+normal/daemon runs, 0s in standalone `--room-monitor`; longitudinal room
+summaries remain tracked under
+[#84](https://github.com/freenet/atlas/issues/84)); manual `room-add` entries
 stay hidden by safe search until classified
 ([#87](https://github.com/freenet/atlas/issues/87)).
 

@@ -367,6 +367,11 @@ enum Cmd {
         /// opt-in (used by `atlas-crawler` auto-discovery).
         #[arg(long)]
         require_listed: bool,
+        /// Refuse to publish unless the fetched room state's signed
+        /// `configuration_version` equals this value (binds automated admission
+        /// to the exact configuration version safety-rated by `room-inspect`).
+        #[arg(long)]
+        expected_config_version: Option<u32>,
         /// Print what would be published without sending it.
         #[arg(long)]
         dry_run: bool,
@@ -380,6 +385,10 @@ enum Cmd {
         owner: String,
         #[arg(long)]
         state_file: Option<PathBuf>,
+        /// Also inspect rooms that are already indexed (used for ongoing
+        /// content-safety rechecks and link discovery).
+        #[arg(long)]
+        include_indexed: bool,
         #[arg(long)]
         json: bool,
     },
@@ -577,6 +586,7 @@ async fn main() -> Result<()> {
             tags,
             featured,
             require_listed,
+            expected_config_version,
             dry_run,
             class,
         } => {
@@ -590,6 +600,7 @@ async fn main() -> Result<()> {
                 tags,
                 *featured,
                 *require_listed,
+                *expected_config_version,
                 *dry_run,
                 class,
             )
@@ -598,8 +609,19 @@ async fn main() -> Result<()> {
         Cmd::RoomInspect {
             owner,
             state_file,
+            include_indexed,
             json,
-        } => room_cmds::room_inspect(&cli, &dir, owner, state_file.as_ref(), *json).await,
+        } => {
+            room_cmds::room_inspect(
+                &cli,
+                &dir,
+                owner,
+                state_file.as_ref(),
+                *include_indexed,
+                *json,
+            )
+            .await
+        }
         Cmd::RoomRefresh {
             owner,
             state_file,
@@ -2214,13 +2236,16 @@ async fn apps(cli: &Cli, dir: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn params_bytes(dir: &Path, slug: &str) -> Result<Vec<u8>> {
+pub(crate) fn index_params(dir: &Path, slug: &str) -> Result<IndexParams> {
     let root = load_key(&dir.join("root.key"))?;
     Ok(IndexParams {
         root_vk: root.verifying_key(),
         slug: slug.to_string(),
-    }
-    .to_bytes())
+    })
+}
+
+fn params_bytes(dir: &Path, slug: &str) -> Result<Vec<u8>> {
+    Ok(index_params(dir, slug)?.to_bytes())
 }
 
 // --- helpers ---

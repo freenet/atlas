@@ -192,65 +192,228 @@ fn cbor_u32(v: &Value) -> Option<u32> {
     u32::try_from(*n).ok()
 }
 
+fn cbor_i64(v: &Value) -> Option<i64> {
+    let Value::Integer(n) = v else { return None };
+    i64::try_from(*n).ok()
+}
+
+/// Mirror of `freenet_scaffold::util::fast_hash` used by River to derive
+/// `MessageId` from `AuthorizedMessageV1.signature` bytes.
+fn river_fast_hash(bytes: &[u8]) -> i64 {
+    let mut hash: i64 = 0;
+    for &byte in bytes {
+        hash = hash.wrapping_mul(31).wrapping_add(byte as i64);
+    }
+    hash
+}
+
+/// A visible plaintext message extracted from a public room's `recent_messages`,
+/// after applying same-author edits and deletes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicMessage {
+    pub author: Option<i64>,
+    pub text: String,
+}
+
+/// Visible public messages extracted from a room state, plus whether older
+/// visible messages were dropped or any entry failed to decode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PublicMessagesView {
+    pub messages: Vec<PublicMessage>,
+    pub truncated: bool,
+}
+
 /// Extract recent plaintext message bodies from an already-verified public room
-/// state, best-effort. Private messages and unvalidated reply quote fields
-/// (`target_author_name`, `target_content_preview`, river#482) are never read.
-pub(crate) fn public_messages_from_state(state: &[u8]) -> Vec<String> {
-    const MAX_MESSAGES_READ: usize = 40;
+/// state, matching River's two-pass `rebuild_actions_state` projection. Private
+/// messages and unvalidated reply quote fields (`target_author_name`,
+/// `target_content_preview`, river#482) are never read.
+///
+/// Pass 1 indexes every non-action public message by its River `MessageId`
+/// (`fast_hash(signature)`). Pass 2 applies same-author `ACTION_TYPE_EDIT` (1)
+/// and `ACTION_TYPE_DELETE` (2) in message order; cross-author edits/deletes
+/// are ignored, matching River's display logic.
+pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
+    // Match River's default `Configuration::max_recent_messages` (100) so
+    // default-configured rooms never drop visible messages from safety checks.
+    const MAX_MESSAGES_READ: usize = 100;
     #[derive(Deserialize)]
     struct RecentMessagesOnly {
         #[serde(default)]
         recent_messages: Option<Value>,
     }
+    struct Slot {
+        author: Option<i64>,
+        text: String,
+        deleted: bool,
+    }
+    enum ParsedAction {
+        Edit {
+            author: Option<i64>,
+            target: i64,
+            new_text: String,
+        },
+        Delete {
+            author: Option<i64>,
+            target: i64,
+        },
+    }
     let Ok(root) = ciborium::de::from_reader::<RecentMessagesOnly, _>(state) else {
-        return Vec::new();
+        return PublicMessagesView {
+            messages: Vec::new(),
+            truncated: true,
+        };
     };
-    let Some(Value::Array(msgs)) = root
-        .recent_messages
-        .as_ref()
-        .and_then(|rm| cbor_map_get(rm, "messages"))
-    else {
-        return Vec::new();
+    let msgs = match root.recent_messages.as_ref() {
+        None | Some(Value::Null) => return PublicMessagesView::default(),
+        Some(rm) => match cbor_map_get(rm, "messages") {
+            Some(Value::Array(msgs)) => msgs,
+            _ => {
+                // Unrecognized `recent_messages` shape (e.g. River schema change):
+                // fail closed by marking the view incomplete/truncated.
+                return PublicMessagesView {
+                    messages: Vec::new(),
+                    truncated: true,
+                };
+            }
+        },
     };
-    let mut out = Vec::new();
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut index_by_id: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    let mut actions: Vec<ParsedAction> = Vec::new();
+    let mut incomplete = false;
+
+    // Pass 1: collect all base messages and build complete id -> slot map first
+    // so actions appearing before their target resolve identically to River.
     for entry in msgs {
-        let Some(pub_body) = cbor_map_get(entry, "message")
-            .and_then(|m| cbor_map_get(m, "content"))
-            .and_then(|c| cbor_map_get(c, "Public"))
+        let Some(msg_obj) = cbor_map_get(entry, "message") else {
+            incomplete = true;
+            continue;
+        };
+        let author = cbor_map_get(msg_obj, "author").and_then(cbor_i64);
+        let msg_id = cbor_map_get(entry, "signature")
+            .and_then(cbor_bytes)
+            .map(|b| river_fast_hash(&b));
+        let Some(pub_body) =
+            cbor_map_get(msg_obj, "content").and_then(|c| cbor_map_get(c, "Public"))
         else {
+            incomplete = true;
             continue;
         };
         let Some(ct) = cbor_map_get(pub_body, "content_type").and_then(cbor_u32) else {
+            incomplete = true;
             continue;
         };
         let Some(data) = cbor_map_get(pub_body, "data").and_then(cbor_bytes) else {
+            incomplete = true;
             continue;
         };
         let Ok(inner) = ciborium::de::from_reader::<Value, _>(data.as_slice()) else {
+            incomplete = true;
             continue;
         };
         match ct {
             // CONTENT_TYPE_TEXT (1) and CONTENT_TYPE_REPLY (3): read only `text`.
             1 | 3 => {
                 if let Some(Value::Text(t)) = cbor_map_get(&inner, "text") {
-                    out.push(t.clone());
+                    let idx = slots.len();
+                    slots.push(Slot {
+                        author,
+                        text: t.clone(),
+                        deleted: false,
+                    });
+                    if let Some(id) = msg_id {
+                        index_by_id.insert(id, idx);
+                    }
+                } else {
+                    incomplete = true;
                 }
             }
-            // CONTENT_TYPE_ACTION (2): read `new_text` for ACTION_TYPE_EDIT (1).
-            2 if cbor_map_get(&inner, "action_type").and_then(cbor_u32) == Some(1) => {
-                if let Some(payload) = cbor_map_get(&inner, "payload").and_then(cbor_bytes) {
-                    if let Ok(edit) = ciborium::de::from_reader::<Value, _>(payload.as_slice()) {
-                        if let Some(Value::Text(t)) = cbor_map_get(&edit, "new_text") {
-                            out.push(t.clone());
+            // CONTENT_TYPE_ACTION (2): queue ACTION_TYPE_EDIT (1) and ACTION_TYPE_DELETE (2) for pass 2.
+            // ACTION_TYPE_REACTION (3) and ACTION_TYPE_REMOVE_REACTION (4) are benign reactions.
+            2 => {
+                let action_type = cbor_map_get(&inner, "action_type").and_then(cbor_u32);
+                let Some(target) = cbor_map_get(&inner, "target").and_then(cbor_i64) else {
+                    incomplete = true;
+                    continue;
+                };
+                match action_type {
+                    Some(1) => {
+                        let new_text = cbor_map_get(&inner, "payload")
+                            .and_then(cbor_bytes)
+                            .and_then(|p| ciborium::de::from_reader::<Value, _>(p.as_slice()).ok())
+                            .and_then(|edit| {
+                                cbor_map_get(&edit, "new_text").and_then(|v| match v {
+                                    Value::Text(t) => Some(t.clone()),
+                                    _ => None,
+                                })
+                            });
+                        if let Some(new_text) = new_text {
+                            actions.push(ParsedAction::Edit {
+                                author,
+                                target,
+                                new_text,
+                            });
+                        } else {
+                            incomplete = true;
                         }
+                    }
+                    Some(2) => {
+                        actions.push(ParsedAction::Delete { author, target });
+                    }
+                    Some(3 | 4) => {}
+                    _ => {
+                        incomplete = true;
                     }
                 }
             }
-            _ => {}
+            // CONTENT_TYPE_EVENT (4): structured room membership/system events.
+            4 => {}
+            _ => {
+                incomplete = true;
+            }
         }
     }
-    if out.len() > MAX_MESSAGES_READ {
+
+    // Pass 2: apply actions in message order against the full message map.
+    for action in actions {
+        match action {
+            ParsedAction::Edit {
+                author,
+                target,
+                new_text,
+            } => {
+                if let Some(&slot_idx) = index_by_id.get(&target) {
+                    let slot = &mut slots[slot_idx];
+                    if !slot.deleted && slot.author.is_some() && slot.author == author {
+                        slot.text = new_text;
+                    }
+                }
+            }
+            ParsedAction::Delete { author, target } => {
+                if let Some(&slot_idx) = index_by_id.get(&target) {
+                    let slot = &mut slots[slot_idx];
+                    if slot.author.is_some() && slot.author == author {
+                        slot.deleted = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<PublicMessage> = slots
+        .into_iter()
+        .filter(|s| !s.deleted)
+        .map(|s| PublicMessage {
+            author: s.author,
+            text: s.text,
+        })
+        .collect();
+    let count_truncated = out.len() > MAX_MESSAGES_READ;
+    if count_truncated {
         out.drain(..out.len() - MAX_MESSAGES_READ);
     }
-    out
+    PublicMessagesView {
+        messages: out,
+        truncated: incomplete || count_truncated,
+    }
 }

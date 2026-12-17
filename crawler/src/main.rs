@@ -143,6 +143,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod dedup;
 mod mirror;
+mod room_monitor;
+use room_monitor::*;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{ArgGroup, Parser};
@@ -371,7 +373,7 @@ struct Cli {
     /// needs it.
     #[arg(long, required_unless_present_any = [
         "forget", "dedup_backfill", "dedup_report", "not_general_report",
-        "not_general_tombstone", "rewrite_decision_log"
+        "not_general_tombstone", "rewrite_decision_log", "room_monitor"
     ])]
     sources: Option<PathBuf>,
     /// File tracking already-added locators (default: <key_dir>/crawler-seen.txt).
@@ -521,6 +523,56 @@ struct Cli {
     /// pass warns.
     #[arg(long, default_value_t = 200)]
     recheck_max: usize,
+    /// Run only the indexed-room content-safety recheck and link-discovery pass
+    /// once and exit. Stop `atlas-crawler.service` before using this: it rewrites
+    /// state files the running daemon also writes.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "recheck",
+            "forget",
+            "dedup_backfill",
+            "dedup_report",
+            "not_general_report",
+            "not_general_tombstone",
+            "rewrite_decision_log",
+            "no_room_monitor",
+        ]
+    )]
+    room_monitor: bool,
+    /// Disable the integrated `room-refresh` and indexed-room monitoring pass
+    /// during normal crawl runs (operational kill switch).
+    #[arg(long)]
+    no_room_monitor: bool,
+    /// File tracking indexed rooms' last safety-checked content fingerprint,
+    /// active room refusal cooldowns, and per-source-room 24h discovery caps
+    /// (default: <key_dir>/crawler-room-monitor.txt).
+    #[arg(long)]
+    room_monitor_state: Option<PathBuf>,
+    /// Dedicated per-pass LLM attempt budget for indexed-room safety rechecks
+    /// (separate from Phase 2's `--max`, while still sharing `--daily-max` and
+    /// `--monthly-max`).
+    #[arg(long, default_value_t = DEFAULT_ROOM_MONITOR_MAX)]
+    room_monitor_max: usize,
+    /// Maximum automatic room removals permitted in a single room-monitor pass
+    /// before tripping the circuit breaker and flagging remaining failures
+    /// instead. Defaults to max(1, 20% of indexed rooms). Pass 0 to flag only.
+    #[arg(long)]
+    room_monitor_max_removals: Option<usize>,
+    /// Minimum seconds between `room-refresh` / re-inspecting an indexed room
+    /// whose previous check succeeded (default: 3600 in normal/daemon crawl
+    /// runs, 0 in standalone `--room-monitor`; pass 0 to check every pass).
+    /// Rooms needing reclassification are always inspected immediately.
+    #[arg(long)]
+    room_monitor_interval: Option<u64>,
+    /// Maximum genuinely new discovery candidates accepted per healthy indexed
+    /// source room within a rolling 24h window.
+    #[arg(long, default_value_t = DEFAULT_ROOM_DAILY_CAP)]
+    room_daily_cap: usize,
+    /// How long (seconds) a room refused by the safety gate or delisted on room
+    /// recheck is blocked from re-discovery and re-indexing (default: 30 days).
+    #[arg(long, default_value_t = DEFAULT_ROOM_REFUSAL_COOLDOWN_SECS)]
+    room_refusal_cooldown: u64,
     /// File holding the duplicate-detection fingerprint of every locator this
     /// crawler indexed (default: <key_dir>/crawler-fingerprints.txt). See
     /// `dedup.rs`. Crawler-local, never published.
@@ -1327,6 +1379,26 @@ impl<'a> Budget<'a> {
             return Err(Denied::Exhausted);
         }
         *used += 1;
+        self.remaining -= 1;
+        self.attempts += 1;
+        self.month_remaining = self.month_remaining.saturating_sub(self.reserve);
+        self.charged = self.charged.saturating_add(self.reserve);
+        self.in_flight = Some(id);
+        Ok(())
+    }
+
+    /// Reserve an additional LLM chunk call for an attempt whose locator has
+    /// already passed `try_take` (so `per_host_max` was already charged once
+    /// for that locator, while `--max`, `--daily-max`, and `--monthly-max`
+    /// still strictly bound every billed API request).
+    fn try_take_extra_chunk(&mut self) -> Result<(), Denied> {
+        if self.exhausted() || self.ledger.broken {
+            return Err(Denied::Exhausted);
+        }
+        let id = self.ledger.record(self.reserve);
+        if self.ledger.broken {
+            return Err(Denied::Exhausted);
+        }
         self.remaining -= 1;
         self.attempts += 1;
         self.month_remaining = self.month_remaining.saturating_sub(self.reserve);
@@ -2829,6 +2901,42 @@ impl DecisionLog {
     }
 }
 
+/// Exclusive advisory file lock serializing all `atlas-crawler` writer modes
+/// (daemon crawl, `--room-monitor`, `--recheck`, `--forget`, `--dedup-backfill`,
+/// `--rewrite-decision-log --apply`) on the same state directory.
+struct StateLock {
+    _file: fs::File,
+}
+
+impl StateLock {
+    fn try_acquire(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("opening crawler state lock {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!(
+                    "another atlas-crawler process holds {} (stop or wait for it first)",
+                    path.display()
+                );
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+    }
+}
+
 /// State that must survive across loop iterations of a long-running crawler.
 #[derive(Default)]
 struct CrawlState {
@@ -2877,6 +2985,15 @@ fn main() -> Result<()> {
         .duplicates
         .clone()
         .unwrap_or_else(|| key_dir.join("crawler-duplicates.txt"));
+    let room_monitor_path = cli
+        .room_monitor_state
+        .clone()
+        .unwrap_or_else(|| key_dir.join("crawler-room-monitor.txt"));
+    let state_lock_path = spend_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&key_dir)
+        .join("crawler.lock");
     // Two of these pointing at the same file is not a harmless misconfiguration.
     // The quarantine and the pending queue share a line shape but NOT a first
     // column (a unix timestamp vs an attempt count), so if they collide, every
@@ -2898,6 +3015,7 @@ fn main() -> Result<()> {
         ("--recheck-state", real(&recheck_state_path)),
         ("--fingerprints", real(&fingerprints_path)),
         ("--duplicates", real(&duplicates_path)),
+        ("--room-monitor-state", real(&room_monitor_path)),
     ];
     for (i, (name_a, a)) in paths.iter().enumerate() {
         for (name_b, b) in &paths[i + 1..] {
@@ -2931,6 +3049,7 @@ fn main() -> Result<()> {
     // and it must work on an installation whose crawl is misconfigured or whose
     // spend ledger is exhausted.
     if !cli.forget.is_empty() {
+        let _state_lock = StateLock::try_acquire(&state_lock_path)?;
         // Loaded here rather than inside, so the repair is testable without a node
         // and so the one network dependency is visible at the call site.
         let registry = AppRegistryView::load(&cli);
@@ -2996,6 +3115,7 @@ fn main() -> Result<()> {
                 pending: &pending_path,
                 quarantine: &quarantine_path,
                 decisions: &decisions_path,
+                room_monitor: Some(&room_monitor_path),
             },
         );
     }
@@ -3004,6 +3124,11 @@ fn main() -> Result<()> {
         return run_not_general(&cli);
     }
     if cli.rewrite_decision_log {
+        let _state_lock = if cli.apply {
+            Some(StateLock::try_acquire(&state_lock_path)?)
+        } else {
+            None
+        };
         return run_rewrite_decision_log(&decisions_path, cli.apply, &|| {
             service_is_active(CRAWLER_SERVICE)
         });
@@ -3033,10 +3158,12 @@ fn main() -> Result<()> {
     }
 
     if cli.dedup_backfill {
+        let _state_lock = StateLock::try_acquire(&state_lock_path)?;
         return run_dedup_backfill(&cli, &fingerprints_path);
     }
 
     if cli.recheck {
+        let _state_lock = StateLock::try_acquire(&state_lock_path)?;
         let prices = Prices::from_cli(cli.input_price, cli.output_price)?;
         let monthly_max = usd_to_micros(cli.monthly_max, "--monthly-max")?;
         let mut ledger = SpendLedger::load(&spend_path, now_secs());
@@ -3058,6 +3185,37 @@ fn main() -> Result<()> {
         );
     }
 
+    if cli.room_monitor {
+        let _state_lock = StateLock::try_acquire(&state_lock_path)?;
+        let prices = Prices::from_cli(cli.input_price, cli.output_price)?;
+        let monthly_max = usd_to_micros(cli.monthly_max, "--monthly-max")?;
+        let now = now_secs();
+        let mut ledger = SpendLedger::load(&spend_path, now);
+        let mut budget = Budget::new(
+            &mut ledger,
+            cli.room_monitor_max,
+            cli.daily_max,
+            cli.room_monitor_max.max(cli.per_host_max),
+            monthly_max,
+            &prices,
+        );
+        return run_standalone_room_monitor(
+            &cli,
+            &seen_path,
+            &pending_path,
+            &quarantine_path,
+            &decisions_path,
+            &fingerprints_path,
+            &duplicates_path,
+            &room_monitor_path,
+            &mut budget,
+            &prices,
+            now,
+            &|| service_is_active(CRAWLER_SERVICE),
+        );
+    }
+
+    let _state_lock = StateLock::try_acquire(&state_lock_path)?;
     let mut state = CrawlState::default();
 
     loop {
@@ -3070,6 +3228,7 @@ fn main() -> Result<()> {
             &decisions_path,
             &fingerprints_path,
             &duplicates_path,
+            &room_monitor_path,
             &mut state,
         ) {
             eprintln!("crawl run error: {e:#}");
@@ -3151,6 +3310,25 @@ fn capture_filter(seen: &HashSet<String>, quarantine: &Quarantine) -> HashSet<St
     seen.iter().cloned().chain(quarantine.held()).collect()
 }
 
+/// Retire locators that exhausted all quarantine retry cycles: log the
+/// terminal decision, append to permanent `seen`, and record in `DecisionLog`.
+/// Shared by `run_once` and `run_standalone_room_monitor`.
+fn retire_decided_quarantine(
+    decided: &[(String, Decided)],
+    seen_path: &Path,
+    seen: &mut HashSet<String>,
+    decisions: &mut DecisionLog,
+    now: u64,
+) {
+    for (loc, decision) in decided {
+        let why = decision.why();
+        eprintln!("giving up on {loc} for good: {why}");
+        seen.insert(loc.clone());
+        append_seen(seen_path, loc);
+        let _ = decisions.record(loc, decision.outcome(), &why, now);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_once(
     cli: &Cli,
@@ -3161,6 +3339,7 @@ fn run_once(
     decisions_path: &Path,
     fingerprints_path: &Path,
     duplicates_path: &Path,
+    room_monitor_path: &Path,
     state: &mut CrawlState,
 ) -> Result<()> {
     let mut seen = load_seen(seen_path);
@@ -3200,7 +3379,7 @@ fn run_once(
     let mut ledger = SpendLedger::load(spend_path, now_secs());
     let calls_before = ledger.calls_in_window();
     let month_before = ledger.month_micros();
-    let mut budget = Budget::new(
+    let budget = Budget::new(
         &mut ledger,
         cli.max,
         cli.daily_max,
@@ -3247,13 +3426,7 @@ fn run_once(
     // permanent: not because one fetch failed, but because several attempts
     // spread over months all did. Without this terminal state the quarantine has
     // no bottom, and re-testing dead links eventually consumes the whole budget.
-    for (loc, decision) in &decided {
-        let why = decision.why();
-        eprintln!("giving up on {loc} for good: {why}");
-        seen.insert(loc.clone());
-        append_seen(seen_path, loc);
-        let _ = decisions.record(loc, decision.outcome(), &why, now_secs());
-    }
+    retire_decided_quarantine(&decided, seen_path, &mut seen, &mut decisions, now_secs());
     let (requeued, held_back) =
         requeue_released(released, &seen, &mut pending, &mut quarantine, now_secs());
     if requeued > 0 {
@@ -3270,7 +3443,11 @@ fn run_once(
     if released_dups > 0 {
         eprintln!("released {released_dups} held duplicate(s) whose canonical left the index");
     }
-    let suppressed = capture_filter(&seen, &quarantine);
+    let mut room_monitor = RoomMonitorState::load(room_monitor_path, now_secs())?;
+    let mut suppressed = capture_filter(&seen, &quarantine);
+    for refused_loc in room_monitor.active_refusals(now_secs()) {
+        suppressed.insert(refused_loc);
+    }
     // Discovery must not re-queue a held duplicate: a hub re-rendered hourly would
     // otherwise pay a render and a contract GET for it every time. The operator's
     // own sources file is exempt, because listing a held duplicate there is the
@@ -3374,6 +3551,107 @@ fn run_once(
     }
     // Only now, with the released locators safely in the queue file.
     dedup.save_held();
+    let _ = quarantine.save();
+
+    // Release the Phase-1 budget view (0 attempts used) so the room monitor
+    // runs with its own dedicated `--room-monitor-max` budget on the same
+    // `SpendLedger`, preventing room safety checks from starving Phase 2's
+    // `--max` (and vice versa) while sharing `--daily-max` and `--monthly-max`.
+    drop(budget);
+    if !cli.no_room_monitor {
+        let rm_now = now_secs();
+        let rm_interval = effective_room_monitor_interval(cli);
+        // Refresh currently indexed [Room] entries on the monitor interval so
+        // rooms that went private, disabled `listed` / `public_admission`, went
+        // unreachable, or renamed are updated or delisted before we inspect them.
+        if room_monitor.refresh_due(rm_now, rm_interval) {
+            match run_room_refresh(cli) {
+                Ok(out) => {
+                    room_monitor.record_refresh(rm_now);
+                    room_monitor.save();
+                    let trimmed = out.trim();
+                    if !trimmed.is_empty() {
+                        for line in trimmed.lines() {
+                            eprintln!("room-refresh: {}", redact_secrets(line));
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("warn: room-refresh failed (continuing with monitor pass): {e:#}");
+                }
+            }
+        }
+
+        // Monitor every currently indexed [Room] entry: skip quiet rooms at
+        // zero token cost, run the general-audience LLM safety gate on rooms
+        // with new messages (delisting with a refusal cooldown on failure up to
+        // the per-pass removal cap), and extract `?room=` and `open#` discovery
+        // links from healthy rooms subject to a per-source-room daily cap.
+        match fetch_live_index(cli) {
+            Ok(live_entries) => {
+                let mut room_budget = Budget::new(
+                    &mut ledger,
+                    cli.room_monitor_max,
+                    cli.daily_max,
+                    cli.room_monitor_max.max(cli.per_host_max),
+                    monthly_max,
+                    &prices,
+                );
+                let room_summary = monitor_indexed_rooms(
+                    cli,
+                    &live_entries,
+                    &registry,
+                    &client,
+                    key.as_deref(),
+                    &model,
+                    now_secs(),
+                    seen_path,
+                    &mut seen,
+                    &mut suppressed_discovered,
+                    &mut pending,
+                    &mut quarantine,
+                    &mut decisions,
+                    &mut room_monitor,
+                    &mut room_budget,
+                    &prices,
+                );
+                captured += room_summary.links_captured;
+                if room_summary.rooms_seen > 0 {
+                    eprintln!(
+                        "room monitor: {} room(s) ({} quiet, {} interval, {} checked,                          {} delisted, {} flagged, {} excluded, {} inconclusive):                          {} link(s) captured, {} capped",
+                        room_summary.rooms_seen,
+                        room_summary.quiet_skipped,
+                        room_summary.interval_skipped,
+                        room_summary.checked_llm,
+                        room_summary.delisted,
+                        room_summary.flagged,
+                        room_summary.excluded,
+                        room_summary.inconclusive,
+                        room_summary.links_captured,
+                        room_summary.links_capped,
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("warn: room monitor skipped (could not read live index: {e:#})");
+            }
+        }
+        // Persist links discovered by the room monitor before Phase 2 starts.
+        if !pending.save() {
+            anyhow::bail!("pending queue could not be persisted after room monitor pass");
+        }
+        let _ = quarantine.save();
+        let _ = room_monitor.save();
+    }
+
+    let mut budget = Budget::new(
+        &mut ledger,
+        cli.max,
+        cli.daily_max,
+        cli.per_host_max,
+        monthly_max,
+        &prices,
+    );
 
     // ---- Phase 2: description. Billed, rationed, and fair. ----
     let mut added = 0usize;
@@ -3400,6 +3678,15 @@ fn run_once(
         .len();
     for (loc, kind, author) in order {
         if seen.contains(&loc) {
+            pending.remove(&loc);
+            continue;
+        }
+        let mapped_for_cooldown = registry.map_locator(&loc).unwrap_or_else(|| loc.clone());
+        let now_item = now_secs();
+        if room_monitor.is_refused(&loc, now_item)
+            || room_monitor.is_refused(&mapped_for_cooldown, now_item)
+        {
+            eprintln!("  skipping {loc}: in room refusal cooldown");
             pending.remove(&loc);
             continue;
         }
@@ -3448,6 +3735,8 @@ fn run_once(
             &mut usage,
             &mut decisions,
             &mut dedup,
+            Some(&mut room_monitor),
+            Some((&mut budget, &prices)),
             now_secs(),
         );
         budget.settle(usage.map(|u| prices.cost(&u)));
@@ -3468,7 +3757,18 @@ fn run_once(
                     Err(e) => eprintln!("  warn: could not hold {loc} ({e:#}); left queued"),
                 }
             }
-            // Indexed, or deliberately refused by the content-safety gate.
+            // Room refused by the content-safety gate: suppressed by a timed
+            // cooldown in `room_monitor`, NOT written to permanent `seen`, so
+            // it can be re-evaluated once the cooldown expires (or `--forget`
+            // clears it).
+            Ok(Verdict::CooldownRefused) => {
+                let recorded = registry.map_locator(&loc).unwrap_or_else(|| loc.clone());
+                pending.remove(&loc);
+                pending.remove(&recorded);
+                quarantine.forget(&loc);
+                quarantine.forget(&recorded);
+            }
+            // Indexed, or deliberately refused permanently.
             // Both are final: mark seen and stop tracking it.
             Ok(verdict) => {
                 if matches!(verdict, Verdict::Indexed) {
@@ -3504,6 +3804,11 @@ fn run_once(
                 eprintln!("  deferring {loc}: {e}");
                 match defer_cause(&e) {
                     Some(DeferCause::DedupUnavailable) => dedup_deferred += 1,
+                    Some(DeferCause::RoomBudgetDeferred) => {
+                        if budget.exhausted() {
+                            break;
+                        }
+                    }
                     _ => unresolvable += 1,
                 }
             }
@@ -3653,6 +3958,7 @@ fn run_once(
     pending.advance_cursor(authors_served.len(), bucket_count);
     pending.report_refusals();
     let _ = pending.save();
+    room_monitor.save();
 
     if registry.apps.is_empty() {
         eprintln!(
@@ -3784,6 +4090,14 @@ struct LiveEntry {
     /// `class.landing` is present and is not `general`.
     landing_not_general: bool,
     has_adult_sections: bool,
+    /// Whether `class` is present on the live entry (`false` when unclassified,
+    /// e.g. after `room-refresh` clears a renamed opt-in room's class).
+    has_class: bool,
+    /// Whether `ext.sb == "o"` (crawler-indexed opt-in room).
+    opt_in_room: bool,
+    /// Published title of the entry (used as a rename TOCTOU guard before
+    /// re-stamping a renamed opt-in room's safety classification).
+    title: Option<String>,
 }
 
 impl LiveEntry {
@@ -3930,6 +4244,8 @@ enum DeferCause {
     UnresolvableApp,
     /// Duplicate detection could not run this run.
     DedupUnavailable,
+    /// A multi-chunk room hit budget exhaustion mid-check (progress saved).
+    RoomBudgetDeferred,
 }
 
 fn defer_cause(e: &anyhow::Error) -> Option<DeferCause> {
@@ -3938,6 +4254,8 @@ fn defer_cause(e: &anyhow::Error) -> Option<DeferCause> {
             Some(DeferCause::UnresolvableApp)
         } else if c.downcast_ref::<DedupUnavailable>().is_some() {
             Some(DeferCause::DedupUnavailable)
+        } else if c.downcast_ref::<RoomBudgetDeferred>().is_some() {
+            Some(DeferCause::RoomBudgetDeferred)
         } else {
             None
         }
@@ -3948,8 +4266,12 @@ fn defer_cause(e: &anyhow::Error) -> Option<DeferCause> {
 #[derive(Debug)]
 enum Verdict {
     Indexed,
-    /// Refused by the admission gate in `index_page`. Final.
+    /// Refused permanently by the admission gate in `index_page` or structural
+    /// room checks. Final (`crawler-seen.txt`).
     Refused,
+    /// Room refused by the content-safety gate under a timed refusal cooldown
+    /// in `RoomMonitorState` (NOT added to permanent `crawler-seen.txt`).
+    CooldownRefused,
     /// Duplicates a live entry. Held, NOT final: see `dedup::HeldStore`.
     Duplicate(dedup::Match),
 }
@@ -4589,6 +4911,9 @@ fn parse_live_index(json: &[u8]) -> Result<Vec<LiveEntry>> {
                     .as_str()
                     .is_some_and(|l| l != LANDING_FLAG),
                 has_adult_sections: r["class"]["has_adult_sections"].as_bool().unwrap_or(false),
+                has_class: !r["class"].is_null(),
+                opt_in_room: r["ext"]["sb"].as_str() == Some("o"),
+                title: r["title"].as_str().map(str::to_string),
             })
         })
         .collect())
@@ -5722,12 +6047,24 @@ fn index_locator(
     usage: &mut Option<Usage>,
     log: &mut DecisionLog,
     dedup: &mut DedupState,
+    room_monitor: Option<&mut RoomMonitorState>,
+    extra_budget: Option<(&mut Budget<'_>, &Prices)>,
     now: u64,
 ) -> Result<Verdict> {
     match classify_room_target(loc, registry) {
         Some(RoomTarget::Room { canon_loc, owner }) => {
             return index_room_locator(
-                cli, client, key, model, &canon_loc, &owner, usage, log, now,
+                cli,
+                client,
+                key,
+                model,
+                &canon_loc,
+                &owner,
+                usage,
+                log,
+                room_monitor,
+                extra_budget,
+                now,
             );
         }
         Some(RoomTarget::RegistryUnavailable) => {
@@ -5834,168 +6171,6 @@ fn classify_room_target(loc: &str, registry: &AppRegistryView) -> Option<RoomTar
         }
     }
     None
-}
-
-#[derive(serde::Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum RoomInspectJson {
-    InvalidOwner {
-        reason: String,
-    },
-    AlreadyIndexed {
-        subject_id: String,
-    },
-    Collision {
-        reason: String,
-    },
-    Excluded {
-        reason: String,
-    },
-    Eligible {
-        #[allow(dead_code)]
-        name: String,
-        text: String,
-    },
-}
-
-fn inspect_room_via_atlasctl(cli: &Cli, owner: &str) -> Result<RoomInspectJson> {
-    let mut cmd = Command::new(&cli.atlasctl);
-    cmd.args(["--node", &cli.node]);
-    if let Some(kd) = &cli.key_dir {
-        cmd.args(["--key-dir", &kd.to_string_lossy()]);
-    }
-    cmd.args(["room-inspect", "--json", "--", owner]);
-    let out = cmd
-        .output()
-        .with_context(|| "running atlasctl room-inspect")?;
-    if !out.status.success() {
-        bail!(
-            "atlasctl room-inspect failed: {}",
-            redact_secrets(String::from_utf8_lossy(&out.stderr).trim())
-        );
-    }
-    serde_json::from_slice(&out.stdout).with_context(|| "atlasctl room-inspect output not json")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn index_room_locator(
-    cli: &Cli,
-    client: &reqwest::blocking::Client,
-    key: Option<&str>,
-    model: &str,
-    canon_loc: &str,
-    owner: &str,
-    usage: &mut Option<Usage>,
-    log: &mut DecisionLog,
-    now: u64,
-) -> Result<Verdict> {
-    let text = match inspect_room_via_atlasctl(cli, owner)? {
-        RoomInspectJson::AlreadyIndexed { subject_id } => {
-            let safe_sid = redact_secrets(&subject_id);
-            eprintln!("  room {canon_loc} is already indexed ({safe_sid}); skipping");
-            if !log.record(
-                canon_loc,
-                Outcome::RoomNotEligible,
-                &format!("already indexed as {safe_sid}"),
-                now,
-            ) {
-                bail!(
-                    "decision log unwritable; leaving {canon_loc} queued rather than \
-                     refusing it with no record"
-                );
-            }
-            return Ok(Verdict::Refused);
-        }
-        RoomInspectJson::InvalidOwner { reason } | RoomInspectJson::Collision { reason } => {
-            let clean_reason = redact_secrets(&reason);
-            eprintln!("  not indexed: {canon_loc} ({clean_reason})");
-            if !log.record(canon_loc, Outcome::RoomNotEligible, &clean_reason, now) {
-                bail!(
-                    "decision log unwritable; leaving {canon_loc} queued rather than \
-                     refusing it with no record"
-                );
-            }
-            return Ok(Verdict::Refused);
-        }
-        RoomInspectJson::Excluded { reason } => {
-            // Mutable owner setting (`listed == false`, `listed == None`,
-            // `Private`, etc.): fail transiently so the room enters quarantine
-            // backoff rather than `crawler-seen.txt` and is picked up once its
-            // owner opts into listing (spending zero LLM tokens meanwhile).
-            let clean_reason = redact_secrets(&reason);
-            bail!("room is not currently eligible ({clean_reason})");
-        }
-        RoomInspectJson::Eligible { text, .. } => text,
-    };
-
-    // Settle the safe-search rating BEFORE adding the room: an unclassified
-    // room entry is hidden by safe search (atlas#87), and defaulting `general`
-    // without rating the room's text would publish a safety claim nobody made.
-    let Some(api_key) = key else {
-        eprintln!("  no OPENAI_API_KEY: not indexing unrated room: {canon_loc}");
-        bail!("OPENAI_API_KEY is required to safety-rate room {canon_loc}");
-    };
-    let clean_text = redact_secrets(&text);
-    let desc = describe_llm(client, api_key, model, canon_loc, &clean_text, usage)?;
-    let a = desc
-        .assessment
-        .as_ref()
-        .ok_or_else(|| anyhow!("missing room safety assessment"))?;
-    if let Admission::Refuse(outcome) = a.admit() {
-        let evidence = a.evidence_for(outcome);
-        let sep = if evidence.is_empty() { "" } else { ": " };
-        eprintln!("  {}: {canon_loc}{sep}{evidence}", outcome.refusal_line());
-        if !log.record(canon_loc, outcome, &evidence, now) {
-            bail!(
-                "decision log unwritable; leaving {canon_loc} queued rather than \
-                 refusing it with no record"
-            );
-        }
-        return Ok(Verdict::Refused);
-    }
-
-    add_room_entry(cli, owner, canon_loc, &desc)?;
-    let _ = log.record(canon_loc, Outcome::Indexed, "volatility=feed", now);
-    Ok(Verdict::Indexed)
-}
-
-fn add_room_entry(cli: &Cli, owner: &str, loc: &str, d: &Described) -> Result<()> {
-    let mut cmd = Command::new(&cli.atlasctl);
-    cmd.args(["--node", &cli.node]);
-    if let Some(kd) = &cli.key_dir {
-        cmd.args(["--key-dir", &kd.to_string_lossy()]);
-    }
-    cmd.arg("room-add");
-    cmd.arg("--require-listed");
-    // `d.snippet` is deliberately NOT published on auto-added rooms: the safety
-    // check inspects the owner's description and latest messages, so a one-off
-    // LLM snippet can paraphrase the owner's description into the index (where
-    // it would outlive edits; see FREENET.md and atlas#84).
-    if !d.tags.is_empty() {
-        let tags: Vec<String> = d
-            .tags
-            .iter()
-            .map(|t| t.replace(',', " ").trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if !tags.is_empty() {
-            cmd.arg(format!("--tags={}", tags.join(",")));
-        }
-    }
-    cmd.arg(format!("--landing={LANDING_FLAG}"));
-    cmd.arg(format!("--adult-sections={ADULT_SECTIONS_FLAG}"));
-    cmd.arg("--volatility=feed");
-    cmd.arg(format!("--classifier={CLASSIFIER_ID}"));
-    cmd.args(["--", owner]);
-    let out = cmd.output().with_context(|| "running atlasctl room-add")?;
-    if !out.status.success() {
-        bail!(
-            "atlasctl room-add failed: {}",
-            redact_secrets(&String::from_utf8_lossy(&out.stderr))
-        );
-    }
-    println!("added room: {loc}");
-    Ok(())
 }
 
 /// Fetch everything a locator has to say, screened: the entry page plus, for an
@@ -9078,6 +9253,7 @@ struct ForgetPaths<'a> {
     pending: &'a Path,
     quarantine: &'a Path,
     decisions: &'a Path,
+    room_monitor: Option<&'a Path>,
 }
 
 fn forget_locators(
@@ -9178,6 +9354,17 @@ fn forget_locators(
         }
     }
 
+    let mut room_monitor_state = paths
+        .room_monitor
+        .map(|p| RoomMonitorState::load(p, now_secs()))
+        .transpose()?;
+    if let Some(rm) = room_monitor_state.as_ref() {
+        for loc in rm.active_refusals(now_secs()) {
+            if let Some(i) = owner(&ts, &loc, registry) {
+                ts[i].found += 1;
+            }
+        }
+    }
     let mut pending = Pending::load(paths.pending);
     for t in ts.iter_mut() {
         let Some((canon, kind)) = t.canon.clone() else {
@@ -9322,6 +9509,19 @@ fn forget_locators(
     // queued repair. Same asymmetry as the queue-before-stores ordering above:
     // when the operation cannot be atomic, order it so a partial failure is the
     // recoverable one.
+    if let Some(rm) = room_monitor_state.as_mut() {
+        let active = rm.active_refusals(now_secs());
+        for loc in active {
+            if let Some(i) = owner(&ts, &loc, registry) {
+                if clear(i, &ts) && rm.forget_refusal(&loc) {
+                    eprintln!("  forgetting room cooldown: {}", redact_secrets(&loc));
+                }
+            }
+        }
+        if !rm.save() {
+            bail!("could not persist room monitor state while forgetting cooldowns");
+        }
+    }
     let quarantine_dropped = rewrite(paths.quarantine, &quarantine_body, true)?;
     let seen_dropped = rewrite(paths.seen, &seen_body, false)?;
 
@@ -9635,6 +9835,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("forget must succeed");
@@ -9681,6 +9882,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("forget must succeed");
@@ -9734,6 +9936,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("forget must succeed");
@@ -9768,6 +9971,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("forget must succeed");
@@ -9803,6 +10007,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("a locator that is not present is not an error");
@@ -9846,6 +10051,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("forget must succeed");
@@ -9890,6 +10096,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("forget must succeed");
@@ -9935,6 +10142,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("forget must succeed");
@@ -10044,6 +10252,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("forget must succeed");
@@ -10101,6 +10310,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         );
 
@@ -10139,6 +10349,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("an unparseable target is removable, not an error");
@@ -10190,6 +10401,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("refusing one target is not a hard error");
@@ -10268,6 +10480,7 @@ mod tests {
                 pending: pending.path(),
                 quarantine: quarantine.path(),
                 decisions: decisions.path(),
+                room_monitor: None,
             },
         )
         .expect("forget must succeed");
@@ -11799,17 +12012,21 @@ mod tests {
     /// on both the add and the recheck-update path.
     #[test]
     fn the_crawler_only_writes_general_and_false() {
-        let src = include_str!("main.rs");
-        let production = src.split("\nmod tests").next().unwrap();
-        let writes: Vec<&str> = production
+        let main_prod = include_str!("main.rs").split("\nmod tests").next().unwrap();
+        let rm_prod = include_str!("room_monitor.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap();
+        let writes: Vec<&str> = main_prod
             .lines()
+            .chain(rm_prod.lines())
             .filter(|l| !l.trim_start().starts_with("//"))
             .filter(|l| l.contains("--landing=") || l.contains("--adult-sections="))
             .collect();
         assert_eq!(
             writes.len(),
-            6,
-            "add_entry, recheck_update, and add_room_entry write both: {writes:?}"
+            8,
+            "add_entry, recheck_update, add_room_entry, and atlasctl_reclassify_room write both: {writes:?}"
         );
         for l in &writes {
             assert!(
@@ -12211,6 +12428,9 @@ mod tests {
             added_at: None,
             landing_not_general: landing != "general",
             has_adult_sections: adult_sections,
+            has_class: true,
+            opt_in_room: false,
+            title: None,
         }
     }
 
@@ -12495,10 +12715,11 @@ mod tests {
                 ["--", "shot"].concat(),
             ])
             .collect();
-        let files: [(&str, &str); 4] = [
+        let files: [(&str, &str); 5] = [
             ("src/main.rs", include_str!("main.rs")),
             ("src/dedup.rs", include_str!("dedup.rs")),
             ("src/mirror.rs", include_str!("mirror.rs")),
+            ("src/room_monitor.rs", include_str!("room_monitor.rs")),
             ("render.js", include_str!("../render.js")),
         ];
         for (name, src) in files {
@@ -12937,6 +13158,9 @@ mod tests {
             added_at: None,
             landing_not_general: false,
             has_adult_sections: false,
+            has_class: true,
+            opt_in_room: false,
+            title: None,
         }
     }
 
@@ -18255,6 +18479,8 @@ mod tests {
             &mut usage,
             &mut log,
             &mut dedup,
+            None,
+            None,
             1000,
         )
         .expect_err("unlisted room must not return Ok/seen");
@@ -18285,6 +18511,8 @@ mod tests {
             &mut usage,
             &mut log,
             &mut dedup,
+            None,
+            None,
             1000,
         )
         .unwrap();
@@ -18307,6 +18535,8 @@ mod tests {
             &mut usage,
             &mut log,
             &mut dedup,
+            None,
+            None,
             1001,
         )
         .unwrap();
@@ -18333,6 +18563,8 @@ mod tests {
             &mut usage,
             &mut log,
             &mut dedup,
+            None,
+            None,
             1001,
         )
         .expect_err("eligible room without OPENAI_API_KEY must not be added unrated");
@@ -18357,6 +18589,8 @@ mod tests {
             &mut usage,
             &mut log,
             &mut dedup,
+            None,
+            None,
             1002,
         )
         .unwrap();
@@ -18383,6 +18617,8 @@ mod tests {
             &mut usage,
             &mut log,
             &mut dedup,
+            None,
+            None,
             1003,
         )
         .unwrap();
@@ -18474,6 +18710,8 @@ mod tests {
             &mut usage,
             &mut log,
             &mut dedup,
+            None,
+            None,
             2000,
         )
         .expect_err("must defer when app registry is unavailable");
@@ -18495,6 +18733,8 @@ mod tests {
             &mut usage,
             &mut log,
             &mut dedup,
+            None,
+            None,
             2001,
         )
         .unwrap();
@@ -18520,6 +18760,8 @@ mod tests {
             &mut usage,
             &mut log,
             &mut dedup,
+            None,
+            None,
             2002,
         )
         .expect_err("unregistered contract with /?room= must fail transiently into quarantine");
@@ -18859,6 +19101,7 @@ mod tests {
                 pending: &pending_path,
                 quarantine: &quarantine_path,
                 decisions: &decisions_path,
+                room_monitor: None,
             },
         )
         .unwrap();
@@ -18907,6 +19150,8 @@ mod tests {
             ROOM_OWNER,
             &mut usage,
             &mut col_log,
+            None,
+            None,
             3000,
         )
         .unwrap();

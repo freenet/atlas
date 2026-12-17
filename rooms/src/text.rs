@@ -37,8 +37,15 @@ fn is_invisible(c: char) -> bool {
 /// Clean `s` to a single printable line of at most `max_bytes` UTF-8 bytes,
 /// cut on a character boundary. `None` when nothing printable is left.
 pub fn sanitize_line(s: &str, max_bytes: usize) -> Option<String> {
+    sanitize_line_checked(s, max_bytes).0
+}
+
+/// Like [`sanitize_line`], also returning `true` if any printable character was
+/// dropped because it would exceed `max_bytes`.
+pub fn sanitize_line_checked(s: &str, max_bytes: usize) -> (Option<String>, bool) {
     let mut out = String::with_capacity(s.len().min(max_bytes));
     let mut pending_space = false;
+    let mut truncated = false;
     for c in s.chars() {
         if is_invisible(c) {
             continue;
@@ -52,6 +59,7 @@ pub fn sanitize_line(s: &str, max_bytes: usize) -> Option<String> {
         }
         let need = c.len_utf8() + usize::from(pending_space);
         if out.len() + need > max_bytes {
+            truncated = true;
             break;
         }
         if pending_space {
@@ -61,9 +69,9 @@ pub fn sanitize_line(s: &str, max_bytes: usize) -> Option<String> {
         out.push(c);
     }
     if out.is_empty() {
-        None
+        (None, truncated)
     } else {
-        Some(out)
+        (Some(out), truncated)
     }
 }
 

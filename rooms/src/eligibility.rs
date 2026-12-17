@@ -4,7 +4,7 @@
 use atlas_common::{Locator, MAX_TITLE};
 use ed25519_dalek::VerifyingKey;
 
-use crate::text::{redact_invitation_secrets, sanitize_line};
+use crate::text::{redact_invitation_secrets, sanitize_line, sanitize_line_checked};
 use crate::view::public_messages_from_state;
 use crate::view::{Privacy, RoomConfig, ViewError};
 
@@ -178,12 +178,39 @@ pub(crate) fn decide(owner: &VerifyingKey, cfg: &RoomConfig, submitted: bool) ->
     })
 }
 
-/// Evaluate a room for automatic crawler discovery (`listed == true` required)
-/// and, when eligible, extract sanitized public text for content-safety rating.
+/// Sanitized public snapshot of an eligible room for crawler safety rating and
+/// link discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrawlerRoomSnapshot {
+    /// Sanitized public text formatted for the general-audience LLM safety
+    /// classifier. Recent messages are ordered newest-first so fixed prefix
+    /// truncation cannot hide recent messages behind older chatter.
+    pub text: String,
+    /// Individual sanitized, invitation-redacted recent public message bodies
+    /// in chronological (oldest-first) order so earlier links claim per-room
+    /// daily discovery cap slots ahead of later bursts.
+    pub messages: Vec<String>,
+    /// Author `MemberId` corresponding 1:1 with `messages` when present in the
+    /// room state, used for per-member fairness inside a room's daily link cap.
+    pub message_authors: Vec<Option<i64>>,
+    /// True when the room exceeded River's default visibility bounds (more than
+    /// 100 visible messages, a description/message exceeding 1,000 bytes, or an
+    /// unreadable message entry) and text could not be represented in full.
+    pub truncated: bool,
+}
+
+/// Evaluate a room for crawler inspection and, when eligible, extract a
+/// sanitized public [`CrawlerRoomSnapshot`].
 ///
-/// Private and unlisted rooms are rejected by [`decide`] with `submitted = false`
-/// BEFORE any description or message text is inspected.
-pub fn inspect_for_crawler(owner: &VerifyingKey, state: &[u8]) -> (Decision, Option<String>) {
+/// When `submitted` is `false`, `listed == true` is required. When `submitted`
+/// is `true` (recheck of curator-submitted rooms), `listed == None` is
+/// permitted while explicit `listed == Some(false)` and `Privacy::Private` are
+/// still excluded by [`decide`] BEFORE any description or message text is read.
+pub fn inspect_for_crawler_with_submission(
+    owner: &VerifyingKey,
+    state: &[u8],
+    submitted: bool,
+) -> (Decision, Option<CrawlerRoomSnapshot>) {
     let cfg = match RoomConfig::from_state(state, owner) {
         Ok(c) => c,
         Err(ViewError::SignedButUnreadable(e)) => {
@@ -199,7 +226,7 @@ pub fn inspect_for_crawler(owner: &VerifyingKey, state: &[u8]) -> (Decision, Opt
             )
         }
     };
-    let decision = decide(owner, &cfg, false);
+    let decision = decide(owner, &cfg, submitted);
     let Decision::Eligible(ref desc) = decision else {
         return (decision, None);
     };
@@ -210,31 +237,75 @@ pub fn inspect_for_crawler(owner: &VerifyingKey, state: &[u8]) -> (Decision, Opt
         "Room name: {}",
         redact_invitation_secrets(&desc.name)
     ));
-    let sanitize_then_redact = |raw: &str, cap: usize| -> Option<String> {
-        let clean = sanitize_line(raw, cap.saturating_add(128))?;
-        sanitize_line(&redact_invitation_secrets(&clean), cap)
-    };
-    if let Some(desc_bytes) = cfg
-        .display
-        .description
-        .as_ref()
-        .and_then(|d| d.public_bytes())
+    // Match River's default `max_message_size` (1,000 bytes) and exceed its
+    // default `max_room_description` (500 bytes) so default-configured rooms
+    // never suffer silent truncation before fingerprinting or safety checks.
+    const MAX_DESC_BYTES: usize = 1_000;
+    const MAX_MSG_BYTES: usize = 1_000;
+    let mut truncated = false;
+    let view = public_messages_from_state(state);
+    let view_truncated = view.truncated;
+    let mut messages = Vec::new();
+    let mut message_authors = Vec::new();
     {
-        if let Ok(raw_desc) = std::str::from_utf8(desc_bytes) {
-            if let Some(clean_desc) = sanitize_then_redact(raw_desc, 1_000) {
-                lines.push(format!("Owner description: {clean_desc}"));
+        let mut sanitize_then_redact = |raw: &str, cap: usize| -> Option<String> {
+            let (clean_wide, trunc_wide) = sanitize_line_checked(raw, cap.saturating_add(2_048));
+            let clean_wide = clean_wide?;
+            let redacted = redact_invitation_secrets(&clean_wide);
+            if !trunc_wide && clean_wide.len() <= cap {
+                // Original message fits inside `cap`: do not truncate or mark
+                // `truncated` if `[REDACTED]` expanded a short secret past `cap`.
+                return sanitize_line_checked(&redacted, redacted.len()).0;
+            }
+            let (final_text, trunc_redacted) = sanitize_line_checked(&redacted, cap);
+            if trunc_wide || trunc_redacted {
+                truncated = true;
+            }
+            final_text
+        };
+        if let Some(desc_bytes) = cfg
+            .display
+            .description
+            .as_ref()
+            .and_then(|d| d.public_bytes())
+        {
+            if let Ok(raw_desc) = std::str::from_utf8(desc_bytes) {
+                if let Some(clean_desc) = sanitize_then_redact(raw_desc, MAX_DESC_BYTES) {
+                    lines.push(format!("Owner description: {clean_desc}"));
+                }
+            }
+        }
+        for m in view.messages {
+            if let Some(clean) = sanitize_then_redact(&m.text, MAX_MSG_BYTES) {
+                messages.push(clean);
+                message_authors.push(m.author);
             }
         }
     }
-    let msgs: Vec<String> = public_messages_from_state(state)
-        .into_iter()
-        .filter_map(|m| sanitize_then_redact(&m, 500))
-        .collect();
-    if !msgs.is_empty() {
+    truncated |= view_truncated;
+    if !messages.is_empty() {
         lines.push("Recent messages:".to_string());
-        for m in msgs {
+        for m in messages.iter().rev() {
             lines.push(format!("- {m}"));
         }
     }
-    (decision, Some(lines.join("\n")))
+    (
+        decision,
+        Some(CrawlerRoomSnapshot {
+            text: lines.join("\n"),
+            messages,
+            message_authors,
+            truncated,
+        }),
+    )
+}
+
+/// Evaluate a room for automatic crawler discovery (`listed == true` required)
+/// and, when eligible, extract sanitized public text for content-safety rating.
+///
+/// Private and unlisted rooms are rejected by [`decide`] with `submitted = false`
+/// BEFORE any description or message text is inspected.
+pub fn inspect_for_crawler(owner: &VerifyingKey, state: &[u8]) -> (Decision, Option<String>) {
+    let (dec, snap) = inspect_for_crawler_with_submission(owner, state, false);
+    (dec, snap.map(|s| s.text))
 }

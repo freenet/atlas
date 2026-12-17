@@ -1438,7 +1438,7 @@ fn inspect_for_crawler_requires_listed_true_and_extracts_sanitized_public_text()
     #[derive(Serialize)]
     struct ActionMsg {
         action_type: u32,
-        target: u64,
+        target: i64,
         payload: Vec<u8>,
     }
     #[derive(Serialize)]
@@ -1491,7 +1491,12 @@ fn inspect_for_crawler_requires_listed_true_and_extracts_sanitized_public_text()
                 data,
             },
         },
-        signature: vec![0u8; 64],
+        signature: vec![t as u8; 64],
+    };
+    let target_id_for = |t: i64| -> i64 {
+        [t as u8; 64]
+            .iter()
+            .fold(0i64, |acc, &b| acc.wrapping_mul(31).wrapping_add(b as i64))
     };
 
     let sk = key();
@@ -1562,11 +1567,18 @@ fn inspect_for_crawler_requires_listed_true_and_extracts_sanitized_public_text()
                     }),
                 ),
                 wrap_msg(
+                    30,
+                    1,
+                    cbor(&TextMsg {
+                        text: "Draft announcement",
+                    }),
+                ),
+                wrap_msg(
                     3,
                     2,
                     cbor(&ActionMsg {
                         action_type: 1,
-                        target: 222,
+                        target: target_id_for(30),
                         payload: cbor(&EditBody {
                             new_text: "Edited announcement with details",
                         }),
@@ -1609,5 +1621,847 @@ fn inspect_for_crawler_requires_listed_true_and_extracts_sanitized_public_text()
     assert!(
         !text.contains("CF_SECRET_88"),
         "zero-width Cf char must not bypass redaction: {text}"
+    );
+}
+
+#[test]
+fn inspect_for_crawler_with_submission_respects_curator_submission_and_orders_newest_first() {
+    use atlas_rooms::eligibility::inspect_for_crawler_with_submission;
+
+    #[derive(Serialize)]
+    struct TextMsg<'a> {
+        text: &'a str,
+    }
+    #[derive(Serialize)]
+    struct PubContent {
+        content_type: u32,
+        data: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    enum ContentWrap {
+        Public(PubContent),
+    }
+    #[derive(Serialize)]
+    struct MsgInner {
+        content: ContentWrap,
+    }
+    #[derive(Serialize)]
+    struct MsgEntry {
+        message: MsgInner,
+    }
+    #[derive(Serialize)]
+    struct MsgsWrap {
+        messages: Vec<MsgEntry>,
+    }
+    #[derive(Serialize)]
+    enum Privacy {
+        Public,
+        Private,
+    }
+    #[derive(Serialize)]
+    struct Policy {
+        listed: bool,
+    }
+    #[derive(Serialize)]
+    struct Cfg {
+        configuration_version: u32,
+        privacy_mode: Privacy,
+        display: DisplayMeta,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        public_admission: Option<Policy>,
+    }
+    #[derive(Serialize)]
+    struct DisplayMeta {
+        name: Sealed,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<Sealed>,
+    }
+    #[derive(Serialize)]
+    struct AuthCfg {
+        configuration: ciborium::Value,
+        signature: ed25519_dalek::Signature,
+    }
+    #[derive(Serialize)]
+    struct RichState {
+        configuration: AuthCfg,
+        recent_messages: MsgsWrap,
+    }
+    let sk = SigningKey::from_bytes(&[73u8; 32]);
+    let vk = sk.verifying_key();
+    let make_state = |privacy: Privacy, listed: Option<bool>, msgs: Vec<String>| {
+        let cfg = Cfg {
+            configuration_version: 2,
+            privacy_mode: privacy,
+            display: DisplayMeta {
+                name: Sealed::Public {
+                    value: b"Active Lobby".to_vec(),
+                },
+                description: Some(Sealed::Public {
+                    value: b"General public chat.".to_vec(),
+                }),
+            },
+            public_admission: listed.map(|l| Policy { listed: l }),
+        };
+        let cfg_val = ciborium::Value::serialized(&cfg).unwrap();
+        let sig = sk.sign(&cbor(&cfg_val));
+        let entries = msgs
+            .into_iter()
+            .map(|t| MsgEntry {
+                message: MsgInner {
+                    content: ContentWrap::Public(PubContent {
+                        content_type: 1,
+                        data: cbor(&TextMsg { text: &t }),
+                    }),
+                },
+            })
+            .collect();
+        cbor(&RichState {
+            configuration: AuthCfg {
+                configuration: cfg_val,
+                signature: sig,
+            },
+            recent_messages: MsgsWrap { messages: entries },
+        })
+    };
+
+    // 25 long benign messages (~11 KB > LLM_TEXT_CHARS=6000), followed by 1 newest message.
+    let mut msgs: Vec<String> = (0..25)
+        .map(|i| format!("older message {i:02} {}", "benign ".repeat(60)))
+        .collect();
+    msgs.push("NEWEST_ALERT_MESSAGE_AT_TAIL".to_string());
+
+    // Curator-submitted room without public_admission (listed == None) is eligible when submitted=true,
+    // excluded when submitted=false.
+    let raw_curator = make_state(Privacy::Public, None, msgs.clone());
+    assert!(matches!(
+        inspect_for_crawler_with_submission(&vk, &raw_curator, false),
+        (Decision::Excluded(Exclusion::NotListed, Some(2)), None)
+    ));
+    let (dec, snap) = inspect_for_crawler_with_submission(&vk, &raw_curator, true);
+    let _ = eligible(dec);
+    let snap = snap.expect("curator-submitted room yields snapshot");
+    // Newest message must appear near the head of `text` (within first 1000 chars) so LLM_TEXT_CHARS
+    // truncation can never hide recent messages behind old chatter.
+    let head: String = snap.text.chars().take(1000).collect();
+    assert!(
+        head.contains("NEWEST_ALERT_MESSAGE_AT_TAIL"),
+        "newest message must be at the top of classification text; head was:\n{head}"
+    );
+    // Chronological order preserved in `messages` so earlier legitimate links claim daily cap slots first.
+    assert_eq!(snap.messages.len(), 26);
+    assert!(snap.messages[0].starts_with("older message 00"));
+    assert_eq!(snap.messages[25], "NEWEST_ALERT_MESSAGE_AT_TAIL");
+
+    // Explicit listed=false or Private is excluded even when submitted=true, leaking no text.
+    let raw_unlisted = make_state(Privacy::Public, Some(false), msgs.clone());
+    assert!(matches!(
+        inspect_for_crawler_with_submission(&vk, &raw_unlisted, true),
+        (Decision::Excluded(Exclusion::NotListed, Some(2)), None)
+    ));
+    let raw_private = make_state(Privacy::Private, Some(true), msgs);
+    assert!(matches!(
+        inspect_for_crawler_with_submission(&vk, &raw_private, true),
+        (Decision::Excluded(Exclusion::Private, Some(2)), None)
+    ));
+}
+
+#[test]
+fn public_messages_honor_same_author_deletes_and_edits_and_ignore_cross_author_actions() {
+    use atlas_rooms::eligibility::inspect_for_crawler_with_submission;
+
+    #[derive(Serialize)]
+    struct TextMsg<'a> {
+        text: &'a str,
+    }
+    #[derive(Serialize)]
+    struct EditBody<'a> {
+        new_text: &'a str,
+    }
+    #[derive(Serialize)]
+    struct ActionMsg {
+        action_type: u32,
+        target: i64,
+        payload: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    struct PubContent {
+        content_type: u32,
+        data: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    enum ContentWrap {
+        Public(PubContent),
+    }
+    #[derive(Serialize)]
+    struct MsgInner {
+        author: i64,
+        content: ContentWrap,
+    }
+    #[derive(Serialize)]
+    struct AuthMsg {
+        message: MsgInner,
+        signature: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    struct MsgsWrap {
+        messages: Vec<AuthMsg>,
+    }
+    #[derive(Serialize)]
+    struct RichState {
+        configuration: Auth,
+        recent_messages: MsgsWrap,
+    }
+
+    fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(v, &mut out).unwrap();
+        out
+    }
+    fn fast_hash(bytes: &[u8]) -> i64 {
+        let mut h: i64 = 0;
+        for &b in bytes {
+            h = h.wrapping_mul(31).wrapping_add(b as i64);
+        }
+        h
+    }
+    fn wrap(author: i64, sig_seed: u8, ct: u32, data: Vec<u8>) -> (AuthMsg, i64) {
+        let sig = vec![sig_seed; 64];
+        let id = fast_hash(&sig);
+        (
+            AuthMsg {
+                message: MsgInner {
+                    author,
+                    content: ContentWrap::Public(PubContent {
+                        content_type: ct,
+                        data,
+                    }),
+                },
+                signature: sig,
+            },
+            id,
+        )
+    }
+
+    let sk = SigningKey::from_bytes(&[190u8; 32]);
+    let vk = sk.verifying_key();
+    let mut cfg = cfg(1, Pm::Public, public_text("Moderated Lobby"), None);
+    cfg.public_admission = Some(Policy { listed: true });
+    let mut signed = Vec::new();
+    ciborium::ser::into_writer(&cfg, &mut signed).unwrap();
+    let sig = sk.sign(&signed);
+
+    // Author 10 posts a message then deletes it.
+    let (m1, id1) = wrap(
+        10,
+        1,
+        1,
+        cbor(&TextMsg {
+            text: "BAD_DELETED_BY_AUTHOR",
+        }),
+    );
+    let (del_ok, _) = wrap(
+        10,
+        2,
+        2,
+        cbor(&ActionMsg {
+            action_type: 2,
+            target: id1,
+            payload: vec![],
+        }),
+    );
+    // Author 20 posts a message; author 10 tries to delete and edit it (must be ignored).
+    let (m2, id2) = wrap(
+        20,
+        3,
+        1,
+        cbor(&TextMsg {
+            text: "Kept message from author 20",
+        }),
+    );
+    let (del_forged, _) = wrap(
+        10,
+        4,
+        2,
+        cbor(&ActionMsg {
+            action_type: 2,
+            target: id2,
+            payload: vec![],
+        }),
+    );
+    let (edit_forged, _) = wrap(
+        10,
+        5,
+        2,
+        cbor(&ActionMsg {
+            action_type: 1,
+            target: id2,
+            payload: cbor(&EditBody {
+                new_text: "FORGED_EDIT_BY_OTHER_AUTHOR",
+            }),
+        }),
+    );
+    // Author 30 posts a message then edits it in place (original text must not remain).
+    let (m3, id3) = wrap(
+        30,
+        6,
+        1,
+        cbor(&TextMsg {
+            text: "OLD_TYPO_BEFORE_EDIT",
+        }),
+    );
+    let (edit_ok, _) = wrap(
+        30,
+        7,
+        2,
+        cbor(&ActionMsg {
+            action_type: 1,
+            target: id3,
+            payload: cbor(&EditBody {
+                new_text: "Clean edited text from author 30",
+            }),
+        }),
+    );
+
+    let state = cbor(&RichState {
+        configuration: Auth {
+            configuration: cfg,
+            signature: sig,
+        },
+        recent_messages: MsgsWrap {
+            messages: vec![m1, del_ok, m2, del_forged, edit_forged, m3, edit_ok],
+        },
+    });
+
+    let (dec, snap) = inspect_for_crawler_with_submission(&vk, &state, false);
+    assert!(matches!(dec, Decision::Eligible(_)));
+    let snap = snap.expect("eligible snapshot");
+    assert_eq!(
+        snap.messages,
+        vec![
+            "Kept message from author 20",
+            "Clean edited text from author 30"
+        ]
+    );
+    assert_eq!(snap.message_authors, vec![Some(20), Some(30)]);
+    assert!(!snap.text.contains("BAD_DELETED_BY_AUTHOR"));
+    assert!(!snap.text.contains("FORGED_EDIT_BY_OTHER_AUTHOR"));
+    assert!(!snap.text.contains("OLD_TYPO_BEFORE_EDIT"));
+    assert!(snap.text.contains("Clean edited text from author 30"));
+}
+
+#[test]
+fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
+    use atlas_rooms::eligibility::inspect_for_crawler_with_submission;
+
+    #[derive(Serialize)]
+    struct TextMsg<'a> {
+        text: &'a str,
+    }
+    #[derive(Serialize)]
+    struct EditBody<'a> {
+        new_text: &'a str,
+    }
+    #[derive(Serialize)]
+    struct ActionMsg {
+        action_type: u32,
+        target: i64,
+        payload: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    struct PubContent {
+        content_type: u32,
+        data: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    enum ContentWrap {
+        Public(PubContent),
+    }
+    #[derive(Serialize)]
+    struct MsgInner {
+        author: i64,
+        content: ContentWrap,
+    }
+    #[derive(Serialize)]
+    struct AuthMsg {
+        message: MsgInner,
+        signature: Vec<u8>,
+    }
+    #[derive(Serialize)]
+    struct MsgsWrap {
+        messages: Vec<AuthMsg>,
+    }
+    #[derive(Serialize)]
+    struct RichState {
+        configuration: Auth,
+        recent_messages: MsgsWrap,
+    }
+
+    fn cbor<T: Serialize>(v: &T) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(v, &mut out).unwrap();
+        out
+    }
+    // Golden vector verified against `freenet_scaffold::util::fast_hash` (0.2.2):
+    // fast_hash(b"river-sig-A") == 96_317_307_532_289_860_i64
+    // (computed by h = h.wrapping_mul(31).wrapping_add(b as i64)).
+    const GOLDEN_SIG_A: &[u8] = b"river-sig-A";
+    const GOLDEN_HASH_A: i64 = {
+        let mut h: i64 = 0;
+        let mut i = 0;
+        while i < GOLDEN_SIG_A.len() {
+            h = h.wrapping_mul(31).wrapping_add(GOLDEN_SIG_A[i] as i64);
+            i += 1;
+        }
+        h
+    };
+    assert_eq!(GOLDEN_HASH_A, 96_317_307_532_289_860_i64);
+
+    let wrap = |author: i64, sig: Vec<u8>, ct: u32, data: Vec<u8>| AuthMsg {
+        message: MsgInner {
+            author,
+            content: ContentWrap::Public(PubContent {
+                content_type: ct,
+                data,
+            }),
+        },
+        signature: sig,
+    };
+
+    let sk = SigningKey::from_bytes(&[191u8; 32]);
+    let vk = sk.verifying_key();
+    let mut cfg = cfg(1, Pm::Public, public_text("Two-Pass Room"), None);
+    cfg.public_admission = Some(Policy { listed: true });
+    let mut signed = Vec::new();
+    ciborium::ser::into_writer(&cfg, &mut signed).unwrap();
+    let sig = sk.sign(&signed);
+
+    // 1. Action-before-target: edit precedes its target message in the array.
+    let edit_before = wrap(
+        10,
+        b"edit-before".to_vec(),
+        2,
+        cbor(&ActionMsg {
+            action_type: 1,
+            target: GOLDEN_HASH_A,
+            payload: cbor(&EditBody {
+                new_text: "Edited via action-before-target",
+            }),
+        }),
+    );
+    let target_a = wrap(
+        10,
+        GOLDEN_SIG_A.to_vec(),
+        1,
+        cbor(&TextMsg {
+            text: "ORIGINAL_REPLACED_BY_EARLY_EDIT",
+        }),
+    );
+
+    // 2. Orphan edit (target absent): ignored, matching River's rebuild_actions_state.
+    let orphan_edit = wrap(
+        20,
+        b"orphan-edit".to_vec(),
+        2,
+        cbor(&ActionMsg {
+            action_type: 1,
+            target: 999_999_999,
+            payload: cbor(&EditBody {
+                new_text: "ORPHAN_EDIT_SHOULD_NOT_APPEAR",
+            }),
+        }),
+    );
+
+    // 3. Edit-then-delete: same author edits then deletes -> message removed.
+    let sig_b = b"river-sig-B".to_vec();
+    let hash_b = sig_b
+        .iter()
+        .fold(0i64, |h, &b| h.wrapping_mul(31).wrapping_add(b as i64));
+    let target_b = wrap(30, sig_b, 1, cbor(&TextMsg { text: "INITIAL_B" }));
+    let edit_b = wrap(
+        30,
+        b"edit-b".to_vec(),
+        2,
+        cbor(&ActionMsg {
+            action_type: 1,
+            target: hash_b,
+            payload: cbor(&EditBody {
+                new_text: "EDITED_THEN_DELETED_B",
+            }),
+        }),
+    );
+    let delete_b = wrap(
+        30,
+        b"delete-b".to_vec(),
+        2,
+        cbor(&ActionMsg {
+            action_type: 2,
+            target: hash_b,
+            payload: vec![],
+        }),
+    );
+
+    let state = cbor(&RichState {
+        configuration: Auth {
+            configuration: cfg.clone(),
+            signature: sig,
+        },
+        recent_messages: MsgsWrap {
+            messages: vec![
+                edit_before,
+                target_a,
+                orphan_edit,
+                target_b,
+                edit_b,
+                delete_b,
+            ],
+        },
+    });
+    let (dec, snap) = inspect_for_crawler_with_submission(&vk, &state, false);
+    assert!(matches!(dec, Decision::Eligible(_)));
+    let snap = snap.expect("snapshot");
+    assert!(!snap.truncated);
+    assert_eq!(snap.messages, vec!["Edited via action-before-target"]);
+    assert_eq!(snap.message_authors, vec![Some(10)]);
+    assert!(!snap.text.contains("ORIGINAL_REPLACED_BY_EARLY_EDIT"));
+    assert!(!snap.text.contains("ORPHAN_EDIT_SHOULD_NOT_APPEAR"));
+    assert!(!snap.text.contains("EDITED_THEN_DELETED_B"));
+
+    // 4. Default River bounds (100 messages of 900 bytes each) do NOT truncate.
+    let body_900 = "x".repeat(900);
+    let msgs_100: Vec<AuthMsg> = (0..100u32)
+        .map(|i| {
+            wrap(
+                i as i64,
+                format!("sig-{i}").into_bytes(),
+                1,
+                cbor(&TextMsg { text: &body_900 }),
+            )
+        })
+        .collect();
+    let state_100 = cbor(&RichState {
+        configuration: Auth {
+            configuration: cfg.clone(),
+            signature: sig,
+        },
+        recent_messages: MsgsWrap { messages: msgs_100 },
+    });
+    let (_, snap_100) = inspect_for_crawler_with_submission(&vk, &state_100, false);
+    let snap_100 = snap_100.expect("100-msg snapshot");
+    assert_eq!(snap_100.messages.len(), 100);
+    assert!(!snap_100.truncated);
+
+    // 5. Exceeding 100 messages drops the OLDEST messages and sets `truncated = true`.
+    let msgs_101: Vec<AuthMsg> = (0..101u32)
+        .map(|i| {
+            wrap(
+                i as i64,
+                format!("sig-over-{i}").into_bytes(),
+                1,
+                cbor(&TextMsg {
+                    text: &format!("msg-{i}"),
+                }),
+            )
+        })
+        .collect();
+    let state_101 = cbor(&RichState {
+        configuration: Auth {
+            configuration: cfg.clone(),
+            signature: sig,
+        },
+        recent_messages: MsgsWrap { messages: msgs_101 },
+    });
+    let (_, snap_101) = inspect_for_crawler_with_submission(&vk, &state_101, false);
+    let snap_101 = snap_101.expect("101-msg snapshot");
+    assert_eq!(snap_101.messages.len(), 100);
+    assert_eq!(snap_101.messages[0], "msg-1");
+    assert_eq!(snap_101.messages[99], "msg-100");
+    assert!(snap_101.truncated);
+
+    // 5b. 101 base messages + 1 same-author delete -> 100 visible messages, NOT truncated.
+    let mut msgs_101_del: Vec<AuthMsg> = (0..101u32)
+        .map(|i| {
+            wrap(
+                i as i64,
+                format!("sig-del101-{i}").into_bytes(),
+                1,
+                cbor(&TextMsg {
+                    text: &format!("kept-{i}"),
+                }),
+            )
+        })
+        .collect();
+    let del0_id = b"sig-del101-0"
+        .iter()
+        .fold(0i64, |h, &b| h.wrapping_mul(31).wrapping_add(b as i64));
+    msgs_101_del.push(wrap(
+        0,
+        b"sig-del101-action".to_vec(),
+        2,
+        cbor(&ActionMsg {
+            action_type: 2,
+            target: del0_id,
+            payload: vec![],
+        }),
+    ));
+    let state_101_del = cbor(&RichState {
+        configuration: Auth {
+            configuration: cfg.clone(),
+            signature: sig,
+        },
+        recent_messages: MsgsWrap {
+            messages: msgs_101_del,
+        },
+    });
+    let (_, snap_101_del) = inspect_for_crawler_with_submission(&vk, &state_101_del, false);
+    let snap_101_del = snap_101_del.expect("101-with-delete snapshot");
+    assert_eq!(snap_101_del.messages.len(), 100);
+    assert_eq!(snap_101_del.messages[0], "kept-1");
+    assert!(!snap_101_del.truncated);
+
+    let body_1050 = "y".repeat(1_050);
+    let state_long_msg = cbor(&RichState {
+        configuration: Auth {
+            configuration: cfg,
+            signature: sig,
+        },
+        recent_messages: MsgsWrap {
+            messages: vec![wrap(
+                1,
+                b"long-sig".to_vec(),
+                1,
+                cbor(&TextMsg { text: &body_1050 }),
+            )],
+        },
+    });
+    let (_, snap_long) = inspect_for_crawler_with_submission(&vk, &state_long_msg, false);
+    let snap_long = snap_long.expect("long-msg snapshot");
+    assert!(snap_long.truncated);
+}
+
+#[test]
+fn inspect_marks_incomplete_shapes_truncated_and_handles_redaction_and_edge_cases() {
+    use atlas_rooms::eligibility::inspect_for_crawler_with_submission;
+    use ciborium::Value;
+    let fast_hash = |b: &[u8]| -> i64 {
+        b.iter()
+            .fold(0i64, |h, &x| h.wrapping_mul(31).wrapping_add(x as i64))
+    };
+    let cbor = |v: &Value| -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(v, &mut out).unwrap();
+        out
+    };
+    let sk = SigningKey::from_bytes(&[91u8; 32]);
+    let vk = sk.verifying_key();
+
+    // 0. Description > 1,000 bytes sets `truncated = true`.
+    let long_desc = "d".repeat(1_050);
+    let mut cfg_ld = cfg(
+        1,
+        Pm::Public,
+        public_text("Edge Room"),
+        Some(public_text(&long_desc)),
+    );
+    cfg_ld.public_admission = Some(Policy { listed: true });
+    let state_long_desc = signed_state(&sk, cfg_ld);
+    let (_, snap_ld) = inspect_for_crawler_with_submission(&vk, &state_long_desc, false);
+    assert!(
+        snap_ld.expect("long desc").truncated,
+        "description > 1,000 bytes must set truncated"
+    );
+
+    // Base signed configuration with short description.
+    let mut cfg_short = cfg(
+        1,
+        Pm::Public,
+        public_text("Edge Room"),
+        Some(public_text("Short desc")),
+    );
+    cfg_short.public_admission = Some(Policy { listed: true });
+    let mut signed = Vec::new();
+    ciborium::ser::into_writer(&cfg_short, &mut signed).unwrap();
+    let sig = sk.sign(&signed);
+    let sig_bytes: Vec<Value> = sig
+        .to_bytes()
+        .iter()
+        .map(|&b| Value::Integer(b.into()))
+        .collect();
+    let cfg_val: Value = ciborium::de::from_reader(signed.as_slice()).unwrap();
+    let auth_cfg = Value::Map(vec![
+        (Value::Text("configuration".into()), cfg_val),
+        (Value::Text("signature".into()), Value::Array(sig_bytes)),
+    ]);
+
+    let make_state = |recent_messages: Value| -> Vec<u8> {
+        cbor(&Value::Map(vec![
+            (Value::Text("configuration".into()), auth_cfg.clone()),
+            (Value::Text("recent_messages".into()), recent_messages),
+        ]))
+    };
+
+    // 1. Unrecognized recent_messages shape (not a map with `messages: Array`) -> truncated.
+    let bad_shape = make_state(Value::Map(vec![(
+        Value::Text("entries_v2".into()),
+        Value::Array(vec![]),
+    )]));
+    let (_, snap_bad) = inspect_for_crawler_with_submission(&vk, &bad_shape, false);
+    assert!(
+        snap_bad.expect("bad shape").truncated,
+        "unrecognized recent_messages shape must fail closed as truncated"
+    );
+
+    // 2. Redacting a short invitation secret near the 1,000-byte mark must NOT spuriously set truncated.
+    let mut near_cap = "a".repeat(980);
+    near_cap.push_str(" ?invitation=ab");
+    assert!(near_cap.len() <= 1_000);
+    let pub_msg = |author: Option<i64>, sig_val: Value, ct: u32, data: Vec<u8>| -> Value {
+        let mut msg_fields = vec![(
+            Value::Text("content".into()),
+            Value::Map(vec![(
+                Value::Text("Public".into()),
+                Value::Map(vec![
+                    (
+                        Value::Text("content_type".into()),
+                        Value::Integer(ct.into()),
+                    ),
+                    (Value::Text("data".into()), Value::Bytes(data)),
+                ]),
+            )]),
+        )];
+        if let Some(a) = author {
+            msg_fields.push((Value::Text("author".into()), Value::Integer(a.into())));
+        }
+        Value::Map(vec![
+            (Value::Text("message".into()), Value::Map(msg_fields)),
+            (Value::Text("signature".into()), sig_val),
+        ])
+    };
+    let text_cbor = |t: &str| {
+        cbor(&Value::Map(vec![(
+            Value::Text("text".into()),
+            Value::Text(t.into()),
+        )]))
+    };
+    let state_redact = make_state(Value::Map(vec![(
+        Value::Text("messages".into()),
+        Value::Array(vec![pub_msg(
+            Some(1),
+            Value::Bytes(b"sig-redact".to_vec()),
+            1,
+            text_cbor(&near_cap),
+        )]),
+    )]));
+    let (_, snap_r) = inspect_for_crawler_with_submission(&vk, &state_redact, false);
+    let snap_r = snap_r.expect("redaction snapshot");
+    assert!(
+        !snap_r.truncated,
+        "redaction expansion must not mark <=1000B msg truncated"
+    );
+    assert!(snap_r.messages[0].contains("[REDACTED]"));
+
+    // 3. Delete-then-edit with Value::Bytes signature: edit after delete is ignored;
+    //    authorless message cannot be edited by authorless action; benign EVENT (4)
+    //    and REACTION (3) do not trip truncated.
+    let target_id = fast_hash(b"bytes-sig-1");
+    let anon_id = fast_hash(b"bytes-sig-anon");
+    let del_cbor = cbor(&Value::Map(vec![
+        (Value::Text("action_type".into()), Value::Integer(2.into())),
+        (
+            Value::Text("target".into()),
+            Value::Integer(target_id.into()),
+        ),
+    ]));
+    let edit_payload = cbor(&Value::Map(vec![(
+        Value::Text("new_text".into()),
+        Value::Text("resurrected".into()),
+    )]));
+    let edit_cbor = |tgt: i64| {
+        cbor(&Value::Map(vec![
+            (Value::Text("action_type".into()), Value::Integer(1.into())),
+            (Value::Text("target".into()), Value::Integer(tgt.into())),
+            (
+                Value::Text("payload".into()),
+                Value::Bytes(edit_payload.clone()),
+            ),
+        ]))
+    };
+    let react_cbor = cbor(&Value::Map(vec![
+        (Value::Text("action_type".into()), Value::Integer(3.into())),
+        (Value::Text("target".into()), Value::Integer(anon_id.into())),
+    ]));
+    let event_cbor = cbor(&Value::Map(vec![(
+        Value::Text("event_type".into()),
+        Value::Integer(1.into()),
+    )]));
+    let state_edge = make_state(Value::Map(vec![(
+        Value::Text("messages".into()),
+        Value::Array(vec![
+            pub_msg(
+                Some(7),
+                Value::Bytes(b"bytes-sig-1".to_vec()),
+                1,
+                text_cbor("will delete"),
+            ),
+            pub_msg(
+                Some(7),
+                Value::Bytes(b"bytes-sig-del".to_vec()),
+                2,
+                del_cbor,
+            ),
+            pub_msg(
+                Some(7),
+                Value::Bytes(b"bytes-sig-edit".to_vec()),
+                2,
+                edit_cbor(target_id),
+            ),
+            pub_msg(
+                None,
+                Value::Bytes(b"bytes-sig-anon".to_vec()),
+                1,
+                text_cbor("anon msg"),
+            ),
+            pub_msg(
+                None,
+                Value::Bytes(b"bytes-sig-anon-edit".to_vec()),
+                2,
+                edit_cbor(anon_id),
+            ),
+            pub_msg(
+                Some(8),
+                Value::Bytes(b"bytes-sig-react".to_vec()),
+                2,
+                react_cbor,
+            ),
+            pub_msg(
+                Some(8),
+                Value::Bytes(b"bytes-sig-event".to_vec()),
+                4,
+                event_cbor,
+            ),
+        ]),
+    )]));
+    let (_, snap_e) = inspect_for_crawler_with_submission(&vk, &state_edge, false);
+    let snap_e = snap_e.expect("edge snapshot");
+    assert!(
+        !snap_e.truncated,
+        "known benign event/reaction must not set truncated"
+    );
+    assert_eq!(snap_e.messages, vec!["anon msg"]);
+    assert_eq!(snap_e.message_authors, vec![None]);
+
+    // 4. Unknown content_type (e.g. 99) -> fails closed as truncated.
+    let state_unknown_ct = make_state(Value::Map(vec![(
+        Value::Text("messages".into()),
+        Value::Array(vec![pub_msg(
+            Some(1),
+            Value::Bytes(b"sig-unk".to_vec()),
+            99,
+            text_cbor("future content"),
+        )]),
+    )]));
+    let (_, snap_u) = inspect_for_crawler_with_submission(&vk, &state_unknown_ct, false);
+    assert!(
+        snap_u.expect("unknown ct").truncated,
+        "unknown content_type must fail closed as truncated"
     );
 }
