@@ -121,10 +121,12 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
   `[Room]` entry (both curator-submitted and opt-in) via
   `atlasctl room-inspect --include-indexed`:
   - Inspection uses a two-pass River edit/delete projection matching River's
-    1,000-message / 1,000-byte inspection window. Snapshots that overflow those bounds
-    are marked `truncated`: Phase 2 refuses to auto-index truncated snapshots and
+    1,000-message / 1,000-byte inspection window (`MAX_MESSAGES_READ`).
+    Snapshots with more than 1,000 visible messages or oversized bodies are
+    marked `truncated`: Phase 2 refuses to auto-index truncated snapshots and
     the monitor flags them for curator review rather than vouching links or
-    auto-reclassifying.
+    auto-reclassifying. Each `LLM_TEXT_CHARS` chunk is still charged against
+    `--max`, `--daily-max`, and `--monthly-max`.
   - Quiet, non-truncated rooms whose full-snapshot BLAKE3 fingerprint is
     unchanged spend zero LLM tokens.
   - Rooms with new messages (or an opt-in room whose `class` was cleared after a

@@ -2127,7 +2127,7 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
     assert!(!snap.text.contains("ORPHAN_EDIT_SHOULD_NOT_APPEAR"));
     assert!(!snap.text.contains("EDITED_THEN_DELETED_B"));
 
-    // 4. Default River bounds (100 messages of 900 bytes each) do NOT truncate.
+    // 4. River-default 100-message room (100 messages of 900 bytes each) does NOT truncate.
     let body_900 = "x".repeat(900);
     let msgs_100: Vec<AuthMsg> = (0..100u32)
         .map(|i| {
@@ -2408,7 +2408,7 @@ fn inspect_allows_rooms_configured_above_100_messages_such_as_river_lobby() {
 
     let state = cbor(&RichState {
         configuration: Auth {
-            configuration: room_cfg,
+            configuration: room_cfg.clone(),
             signature: sig,
         },
         recent_messages: MsgsWrap { messages },
@@ -2424,6 +2424,45 @@ fn inspect_allows_rooms_configured_above_100_messages_such_as_river_lobby() {
     assert_eq!(snap.messages[0], "lobby-msg-0");
     assert_eq!(snap.messages[158], "lobby-reply-23");
     assert!(!snap.text.contains("QUOTE_NEVER_READ"));
+
+    // Also pin the room's full configured capacity (200 visible messages) so
+    // lowering MAX_MESSAGES_READ below 200 fails even before Lobby hits 200.
+    const {
+        assert!(
+            atlas_rooms::view::MAX_MESSAGES_READ >= 200,
+            "MAX_MESSAGES_READ must cover River Lobby's configured 200-message window"
+        );
+    }
+    let full_msgs: Vec<AuthMsg> = (0..200u32)
+        .map(|i| AuthMsg {
+            message: MsgInner {
+                author: (i as i64) + 10,
+                content: ContentWrap::Public(PubContent {
+                    content_type: 1,
+                    data: cbor(&TextMsg {
+                        text: &format!("lobby-full-{i}"),
+                    }),
+                }),
+            },
+            signature: format!("sig-full-{i}").into_bytes(),
+        })
+        .collect();
+    let full_state = cbor(&RichState {
+        configuration: Auth {
+            configuration: room_cfg,
+            signature: sig,
+        },
+        recent_messages: MsgsWrap {
+            messages: full_msgs,
+        },
+    });
+    let (dec_full, snap_full) = inspect_for_crawler_with_submission(&vk, &full_state, true);
+    assert!(matches!(dec_full, Decision::Eligible(_)));
+    let snap_full = snap_full.expect("full 200-message River Lobby snapshot");
+    assert!(!snap_full.truncated);
+    assert_eq!(snap_full.messages.len(), 200);
+    assert_eq!(snap_full.messages[0], "lobby-full-0");
+    assert_eq!(snap_full.messages[199], "lobby-full-199");
 }
 
 #[test]
