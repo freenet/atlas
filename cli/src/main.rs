@@ -516,7 +516,7 @@ struct WebContainerMetadata {
 /// Exit code returned by `atlasctl room-refresh` when the sweep completed
 /// (pointer resolved, index verified, updates published) but one or more
 /// individual room reads failed.
-const EXIT_PARTIAL_ROOM_REFRESH: i32 = 2;
+const EXIT_PARTIAL_ROOM_REFRESH: i32 = 3;
 
 #[tokio::main]
 async fn main() -> Result<()> {

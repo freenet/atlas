@@ -2913,7 +2913,7 @@ struct StateLock {
 }
 
 impl StateLock {
-    fn try_acquire(path: &Path) -> Result<Self> {
+    fn try_acquire_optional(path: &Path) -> Result<Option<Self>> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
@@ -2927,16 +2927,21 @@ impl StateLock {
             .open(path)
             .with_context(|| format!("opening crawler state lock {}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(fs::TryLockError::WouldBlock) => {
-                bail!(
-                    "another atlas-crawler process holds {} (stop or wait for it first)",
-                    path.display()
-                );
-            }
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("locking {}", path.display()))
             }
+        }
+    }
+
+    fn try_acquire(path: &Path) -> Result<Self> {
+        match Self::try_acquire_optional(path)? {
+            Some(lock) => Ok(lock),
+            None => bail!(
+                "another atlas-crawler process holds {} (stop or wait for it first)",
+                path.display()
+            ),
         }
     }
 
@@ -3184,7 +3189,7 @@ fn main() -> Result<()> {
     }
 
     if cli.recheck {
-        let _state_lock = StateLock::acquire_with_wait(&state_lock_path, Duration::from_secs(120))?;
+        let _state_lock = StateLock::acquire_with_wait(&state_lock_path, Duration::from_secs(600))?;
         let prices = Prices::from_cli(cli.input_price, cli.output_price)?;
         let monthly_max = usd_to_micros(cli.monthly_max, "--monthly-max")?;
         let mut ledger = SpendLedger::load(&spend_path, now_secs());
@@ -3239,34 +3244,84 @@ fn main() -> Result<()> {
     let mut state = CrawlState::default();
 
     loop {
-        // Hold the state lock ONLY during the active pass so daily `--recheck`
-        // (and operator repair flags) can run while the daemon sleeps between
-        // iterations.
-        let state_lock = StateLock::try_acquire(&state_lock_path)?;
-        if let Err(e) = run_once(
-            &cli,
-            &seen_path,
-            &spend_path,
-            &pending_path,
-            &quarantine_path,
-            &decisions_path,
-            &fingerprints_path,
-            &duplicates_path,
-            &room_monitor_path,
-            &mut state,
-        ) {
-            eprintln!("crawl run error: {e:#}");
-        }
-        drop(state_lock);
-        match cli.interval {
-            Some(secs) => {
-                eprintln!("sleeping {secs}s…");
-                std::thread::sleep(Duration::from_secs(secs));
+        if let Some(secs) = cli.interval {
+            if let Err(e) = run_daemon_pass(
+                &cli,
+                &seen_path,
+                &spend_path,
+                &pending_path,
+                &quarantine_path,
+                &decisions_path,
+                &fingerprints_path,
+                &duplicates_path,
+                &room_monitor_path,
+                &state_lock_path,
+                &mut state,
+            ) {
+                eprintln!("crawl run error: {e:#}");
             }
-            None => break,
+            eprintln!("sleeping {secs}s…");
+            std::thread::sleep(Duration::from_secs(secs));
+        } else {
+            let _state_lock = StateLock::try_acquire(&state_lock_path)?;
+            if let Err(e) = run_once(
+                &cli,
+                &seen_path,
+                &spend_path,
+                &pending_path,
+                &quarantine_path,
+                &decisions_path,
+                &fingerprints_path,
+                &duplicates_path,
+                &room_monitor_path,
+                &mut state,
+            ) {
+                eprintln!("crawl run error: {e:#}");
+            }
+            break;
         }
     }
     Ok(())
+}
+
+/// Acquire the state lock for one daemon pass and run `run_once`. If another
+/// `atlas-crawler` process (e.g. daily `--recheck` or an operator repair flag)
+/// currently holds `crawler.lock`, skip this pass without exiting so the daemon
+/// sleeps until the next `--interval` rather than crash-looping.
+#[allow(clippy::too_many_arguments)]
+fn run_daemon_pass(
+    cli: &Cli,
+    seen_path: &Path,
+    spend_path: &Path,
+    pending_path: &Path,
+    quarantine_path: &Path,
+    decisions_path: &Path,
+    fingerprints_path: &Path,
+    duplicates_path: &Path,
+    room_monitor_path: &Path,
+    state_lock_path: &Path,
+    state: &mut CrawlState,
+) -> Result<bool> {
+    let Some(_state_lock) = StateLock::try_acquire_optional(state_lock_path)? else {
+        eprintln!(
+            "daemon: skipping pass while another atlas-crawler process holds {}",
+            state_lock_path.display()
+        );
+        return Ok(false);
+    };
+    run_once(
+        cli,
+        seen_path,
+        spend_path,
+        pending_path,
+        quarantine_path,
+        decisions_path,
+        fingerprints_path,
+        duplicates_path,
+        room_monitor_path,
+        state,
+    )?;
+    Ok(true)
 }
 
 /// Put every released locator back to work, and put back into quarantine any the
@@ -19465,5 +19520,79 @@ exit 1
             "Phase 2 cooldown skip must not call room-inspect for mapped raw URL"
         );
         assert!(!Pending::load(&pending_path).contains(&raw_url));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_pass_skips_when_lock_busy_and_runs_after_release() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources.txt");
+        let seen_path = dir.path().join("seen.txt");
+        let spend_path = dir.path().join("spend.txt");
+        let pending_path = dir.path().join("pending.txt");
+        let quarantine_path = dir.path().join("quarantine.txt");
+        let decisions_path = dir.path().join("decisions.txt");
+        let fingerprints_path = dir.path().join("fingerprints.txt");
+        let duplicates_path = dir.path().join("duplicates.txt");
+        let rm_path = dir.path().join("rm.txt");
+        let lock_path = dir.path().join("crawler.lock");
+        let fake = dir.path().join("fake-atlasctl");
+        fs::write(&sources, "").unwrap();
+        fs::write(
+            &fake,
+            "#!/bin/sh\ncase \"$*\" in\n  *\" apps --json\"*) echo '[]'; exit 0;;\n  *\" show --json\"*) echo '[]'; exit 0;;\nesac\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--no-room-monitor",
+            "--interval",
+            "60",
+            "--sources",
+            sources.to_str().unwrap(),
+            "--atlasctl",
+            fake.to_str().unwrap(),
+        ]);
+        let mut state = CrawlState::default();
+
+        // While another process (e.g. --recheck) holds crawler.lock, the daemon
+        // pass must skip cleanly without returning an error.
+        let held = StateLock::try_acquire(&lock_path).unwrap();
+        let ran = run_daemon_pass(
+            &cli,
+            &seen_path,
+            &spend_path,
+            &pending_path,
+            &quarantine_path,
+            &decisions_path,
+            &fingerprints_path,
+            &duplicates_path,
+            &rm_path,
+            &lock_path,
+            &mut state,
+        )
+        .expect("busy lock must skip pass rather than exiting daemon");
+        assert!(!ran, "busy lock must skip pass");
+
+        // Once the holder releases the lock, the next daemon pass runs normally.
+        drop(held);
+        let ran_after = run_daemon_pass(
+            &cli,
+            &seen_path,
+            &spend_path,
+            &pending_path,
+            &quarantine_path,
+            &decisions_path,
+            &fingerprints_path,
+            &duplicates_path,
+            &rm_path,
+            &lock_path,
+            &mut state,
+        )
+        .expect("pass must run after lock release");
+        assert!(ran_after, "daemon pass must run once lock is free");
     }
 }

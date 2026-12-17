@@ -632,11 +632,10 @@ fn sync_one(
     sync_one_with_submission(dir, state, owner, room_state, true, ch, mint, now)
 }
 
-/// What the read established, for the curator to compare against the room.
 /// Returned by `room_refresh` when the sweep completed and published valid
-/// updates, but one or more individual rooms failed to read. Callers such as
-/// `atlas-crawler` can advance the refresh interval timer rather than retrying
-/// the whole sweep on every daemon tick.
+/// updates, but some (not all) individual rooms failed to read. Callers such
+/// as `atlas-crawler` can advance the refresh interval timer rather than
+/// retrying the whole sweep on every daemon tick.
 #[derive(Debug)]
 pub struct PartialRoomRefreshError {
     pub failures: usize,
@@ -654,6 +653,7 @@ impl std::fmt::Display for PartialRoomRefreshError {
 
 impl std::error::Error for PartialRoomRefreshError {}
 
+/// What the read established, for the curator to compare against the room.
 fn describe_read(d: &Decision) -> String {
     match d {
         Decision::Eligible(desc) => format!(
@@ -760,6 +760,37 @@ fn check_expected_config_version(
     }
 }
 
+async fn publish_room_add_records<FSend, FutSend>(
+    dir: &Path,
+    resolved_floor: Option<&PointerFloor>,
+    records: Vec<SignedRecord>,
+    dry_run: bool,
+    owner: &VerifyingKey,
+    send_recs: FSend,
+) -> Result<()>
+where
+    FSend: FnOnce(Vec<SignedRecord>) -> FutSend,
+    FutSend: std::future::Future<Output = Result<()>>,
+{
+    if dry_run {
+        println!("dry run: {} record(s) not sent", records.len());
+        return Ok(());
+    }
+    if let Some(floor) = resolved_floor {
+        if !floor_is_current(dir, floor)? {
+            bail!(
+                "River's room-contract pointer floor advanced or was withdrawn while \
+                 room-add was running; refusing to publish records planned against a \
+                 superseded room contract."
+            );
+        }
+    }
+    let n = records.len();
+    send_recs(records).await?;
+    println!("published {n} record(s) for room {}", owner_b58(owner));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn room_add(
     cli: &Cli,
@@ -847,23 +878,15 @@ pub async fn room_add(
         }
         return Ok(());
     }
-    if dry_run {
-        println!("dry run: {} record(s) not sent", records.len());
-        return Ok(());
-    }
-    if let Some(ref floor) = resolved_floor {
-        if !floor_is_current(dir, floor)? {
-            bail!(
-                "River's room-contract pointer floor advanced or was withdrawn while \
-                 room-add was running; refusing to publish records planned against a \
-                 superseded room contract."
-            );
-        }
-    }
-    let n = records.len();
-    send_delta(cli, dir, records).await?;
-    println!("published {n} record(s) for room {}", owner_b58(&owner));
-    Ok(())
+    publish_room_add_records(
+        dir,
+        resolved_floor.as_ref(),
+        records,
+        dry_run,
+        &owner,
+        |recs| send_delta(cli, dir, recs),
+    )
+    .await
 }
 
 pub async fn room_inspect(
@@ -1033,6 +1056,9 @@ where
         send_recs(all).await?;
         println!("published {n} record(s) across {} room(s)", owners.len());
     }
+    if failures == owners.len() {
+        bail!("all {} room read(s) failed; aborting sweep", failures);
+    }
     if failures > 0 {
         return Err(PartialRoomRefreshError { failures }.into());
     }
@@ -1069,6 +1095,7 @@ pub async fn room_refresh(
         (true, _) | (false, Some(_)) => None,
         (false, None) => Some(RoomReader::connect(cli, dir).await?),
     };
+    let state_file_bytes = state_file.map(|p| read_state_file(p)).transpose()?;
     let resolved_floor = reader.as_ref().map(|r| r.resolved_floor);
     let reader = tokio::sync::Mutex::new(reader);
     room_refresh_with(
@@ -1081,9 +1108,10 @@ pub async fn room_refresh(
         now,
         |o| {
             let reader = &reader;
+            let state_file_bytes = state_file_bytes.clone();
             async move {
-                if let Some(p) = state_file {
-                    Ok(Some(read_state_file(p)?))
+                if let Some(bytes) = state_file_bytes {
+                    Ok(Some(bytes))
                 } else {
                     let mut guard = reader.lock().await;
                     let r = guard
@@ -2962,6 +2990,67 @@ mod tests {
             .is_some());
         assert_eq!(sent_batches.len(), 1);
         assert_eq!(sent_batches[0].len(), 1);
+
+        // 4. All reads failing returns a regular error (not PartialRoomRefreshError).
+        let err_all_fail = rt
+            .block_on(room_refresh_with(
+                &dir,
+                &state,
+                &[vk1],
+                Some(&floor2),
+                false,
+                false,
+                200,
+                |_| async { Err(anyhow!("node disconnected")) },
+                |_| async { Ok(()) },
+            ))
+            .unwrap_err();
+        assert!(
+            err_all_fail
+                .downcast_ref::<PartialRoomRefreshError>()
+                .is_none(),
+            "all reads failing must not be treated as partial success: {err_all_fail:#}"
+        );
+
+        // 5. room_add's publish_room_add_records refuses superseded floor and sends on current floor.
+        let floor3 = PointerFloor::at(3, [3u8; 32]).unwrap();
+        save_floor(&dir, &floor3).unwrap();
+        let rec = make_room(&sk1, 2, b"One", Some(true));
+        let (signed_rec, _, _) = sync_one(
+            &dir,
+            &state,
+            &vk1,
+            Some(rec),
+            None,
+            &MintOptions::default(),
+            200,
+        )
+        .unwrap();
+        let err_add_floor = rt
+            .block_on(publish_room_add_records(
+                &dir,
+                Some(&floor2),
+                signed_rec.clone(),
+                false,
+                &vk1,
+                |_| async { panic!("stale floor must abort before send_recs") },
+            ))
+            .unwrap_err();
+        assert!(format!("{err_add_floor:#}").contains("pointer floor advanced"));
+        let mut add_sent = 0usize;
+        rt.block_on(publish_room_add_records(
+            &dir,
+            Some(&floor3),
+            signed_rec,
+            false,
+            &vk1,
+            |recs| {
+                add_sent += recs.len();
+                async { Ok(()) }
+            },
+        ))
+        .unwrap();
+        assert_eq!(add_sent, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

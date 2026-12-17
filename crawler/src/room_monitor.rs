@@ -290,6 +290,7 @@ impl RoomMonitorState {
                             path.display(),
                             idx + 1
                         );
+                        st.dirty = true;
                     }
                 }
                 ["room", loc, checked_s, fp_s] => {
@@ -299,6 +300,7 @@ impl RoomMonitorState {
                             path.display(),
                             idx + 1
                         );
+                        st.dirty = true;
                         continue;
                     };
                     if is_blake3_hex(fp_s) {
@@ -325,6 +327,7 @@ impl RoomMonitorState {
                             path.display(),
                             idx + 1
                         );
+                        st.dirty = true;
                     }
                 }
                 ["progress", loc, fp_s, passed_s, at_s] => {
@@ -336,6 +339,7 @@ impl RoomMonitorState {
                             path.display(),
                             idx + 1
                         );
+                        st.dirty = true;
                         continue;
                     };
                     if chunks_passed > 0 && is_blake3_hex(fp_s) && updated_at > progress_cutoff {
@@ -368,6 +372,7 @@ impl RoomMonitorState {
                         st.flagged_not_general.insert((*loc).to_string(), ver);
                     } else {
                         eprintln!("warn: {}:{} malformed ngflag line", path.display(), idx + 1);
+                        st.dirty = true;
                     }
                 }
                 ["fail", loc, fp_s, count_s, last_s] => {
@@ -375,6 +380,7 @@ impl RoomMonitorState {
                         (count_s.parse::<u32>(), last_s.parse::<u64>())
                     else {
                         eprintln!("warn: {}:{} malformed fail line", path.display(), idx + 1);
+                        st.dirty = true;
                         continue;
                     };
                     if count > 0 && is_blake3_hex(fp_s) {
@@ -388,6 +394,7 @@ impl RoomMonitorState {
                         );
                     } else {
                         eprintln!("warn: {}:{} invalid fail record", path.display(), idx + 1);
+                        st.dirty = true;
                     }
                 }
                 ["refusal", loc, until_s] => {
@@ -397,6 +404,7 @@ impl RoomMonitorState {
                             path.display(),
                             idx + 1
                         );
+                        st.dirty = true;
                         continue;
                     };
                     if until > now {
@@ -424,6 +432,7 @@ impl RoomMonitorState {
                             path.display(),
                             idx + 1
                         );
+                        st.dirty = true;
                     }
                     kept.sort_unstable();
                     if kept.is_empty() {
@@ -438,6 +447,7 @@ impl RoomMonitorState {
                         path.display(),
                         idx + 1
                     );
+                    st.dirty = true;
                 }
             }
         }
@@ -1194,8 +1204,8 @@ pub(crate) struct RoomRefreshOutcome {
 /// `listed` / `public_admission`, went unreachable (>24h), or renamed are
 /// updated or delisted on schedule.
 ///
-/// Exit code 2 means the sweep completed and published valid updates, but one
-/// or more individual rooms failed to read; callers advance `last_refresh_at`
+/// Exit code 3 means the sweep completed and published valid updates, but some
+/// (not all) individual rooms failed to read; callers advance `last_refresh_at`
 /// so one dead room does not defeat `--room-monitor-interval`.
 pub(crate) fn run_room_refresh(cli: &Cli) -> Result<RoomRefreshOutcome> {
     let mut cmd = Command::new(&cli.atlasctl);
@@ -1216,7 +1226,7 @@ pub(crate) fn run_room_refresh(cli: &Cli) -> Result<RoomRefreshOutcome> {
             stderr,
         });
     }
-    if out.status.code() == Some(2) {
+    if out.status.code() == Some(3) {
         return Ok(RoomRefreshOutcome {
             stdout,
             partial_read_failures: true,
@@ -4728,7 +4738,7 @@ case "$*" in
     elif [ "$mode" = "partial" ]; then
       echo "room A: refreshed"
       echo "room B: read failed" >&2
-      exit 2
+      exit 3
     else
       echo "fatal error" >&2
       exit 1
