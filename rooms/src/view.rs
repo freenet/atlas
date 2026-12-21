@@ -215,28 +215,26 @@ pub(crate) struct PublicMessage {
     pub text: String,
 }
 
-/// Visible public messages extracted from a room state, plus whether older
-/// visible messages were dropped or any entry failed to decode.
+/// Visible public messages extracted from a room state, plus whether any
+/// message entry failed to decode or contained non-public content.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PublicMessagesView {
     pub messages: Vec<PublicMessage>,
     pub truncated: bool,
 }
 
-/// Maximum number of visible public messages retained from a room's
+/// Maximum number of newest visible public messages retained from a room's
 /// `recent_messages` during crawler inspection.
 ///
-/// Sized well above River's default `Configuration::max_recent_messages` (100)
-/// so owner-configured larger windows (such as River Lobby's 200) are read in
-/// full instead of failing closed as truncated; `crawler` already splits long
-/// snapshots into `LLM_TEXT_CHARS` chunks.
+/// Older visible messages beyond this cap are dropped without setting
+/// `truncated`: River rooms can hold large histories (for example 1,000+
+/// messages), and Atlas inspects the newest recent-message window (further
+/// bounded by [`crate::eligibility::MAX_SNAPSHOT_MSG_BYTES`]) rather than
+/// rejecting active rooms for having deep history.
 ///
-/// Note that Pass 1 still decodes the room's `recent_messages` array before
-/// this cap trims the oldest visible entries, so `MAX_MESSAGES_READ` bounds
-/// snapshot output size and LLM chunk count rather than decode memory. Worst
-/// case (1,000 messages of 1,000 bytes) is ~1 MB (~170+ `LLM_TEXT_CHARS`
-/// chunks), still gated per request by `--max`, `--daily-max`, and
-/// `--monthly-max`.
+/// Note that Pass 1 and Pass 2 still project the room's full `recent_messages`
+/// array so edits and deletes targeting earlier messages are resolved before
+/// trimming to the newest `MAX_MESSAGES_READ` visible entries.
 pub const MAX_MESSAGES_READ: usize = 1_000;
 
 /// Extract recent plaintext message bodies from an already-verified public room
@@ -421,12 +419,11 @@ pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
             text: s.text,
         })
         .collect();
-    let count_truncated = out.len() > MAX_MESSAGES_READ;
-    if count_truncated {
+    if out.len() > MAX_MESSAGES_READ {
         out.drain(..out.len() - MAX_MESSAGES_READ);
     }
     PublicMessagesView {
         messages: out,
-        truncated: incomplete || count_truncated,
+        truncated: incomplete,
     }
 }

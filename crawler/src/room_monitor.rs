@@ -1083,8 +1083,8 @@ where
 
     if truncated {
         bail!(
-            "room {canon_loc} snapshot truncated (more visible messages than the \
-             inspection window); refusing to auto-index unverified history"
+            "room {canon_loc} snapshot truncated (oversized description/message or \
+             unreadable message entry); refusing to auto-index incomplete snapshot"
         );
     }
 
@@ -1906,11 +1906,12 @@ where
                 continue;
             }
             if truncated {
-                // Every inspected message passed safety, but older visible
-                // messages were dropped by the inspection window: never vouch
-                // links or auto-reclassify an incomplete room snapshot.
+                // Every inspected message passed safety, but the snapshot is
+                // incomplete (oversized description/message or unreadable
+                // entry): never vouch links or auto-reclassify an incomplete
+                // room snapshot.
                 let reason =
-                    "room snapshot truncated (more visible messages than inspection window); skipping link vouching and auto-reclassification";
+                    "room snapshot truncated (oversized description/message or unreadable entry); skipping link vouching and auto-reclassification";
                 if !decisions.record(&e.locator, Outcome::FlaggedOnRecheck, reason, now) {
                     eprintln!(
                         "  room monitor: {} snapshot truncated but decision log is unwritable; leaving unflagged to retry",
