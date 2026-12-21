@@ -162,8 +162,9 @@ const FETCH_TIMEOUT_SECS: u64 = 15;
 /// override must be a chat model that supports both.
 const DEFAULT_LLM_MODEL: &str = "gpt-4.1-mini";
 
-/// Hard ceiling on Atlas LLM spend per calendar month, in US dollars.
+/// Default max LLM-billed attempts per run (`--max`).
 const DEFAULT_MAX_ATTEMPTS: usize = 20;
+/// Hard ceiling on Atlas LLM spend per calendar month, in US dollars.
 const DEFAULT_MONTHLY_MAX_USD: f64 = 30.0;
 
 /// List price of `DEFAULT_LLM_MODEL` (gpt-4.1-mini), US dollars per million

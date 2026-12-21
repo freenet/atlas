@@ -20,8 +20,10 @@ pub(crate) const DEFAULT_ROOM_DAILY_CAP: usize = 8;
 /// rechecks (independent of Phase 2's `--max`, sharing `--daily-max` and
 /// `--monthly-max`). Sized to match Phase 2's default `--max` (20) so even a
 /// worst-case 32 KiB windowed snapshot with a 4 KiB owner description (at most
-/// ~15 chunks, ~6 to 9 chunks typically) completes in a single pass instead of
-/// resetting fingerprint-keyed chunk progress on active rooms.
+/// 15 chunks, ~6 to 9 chunks typically) completes in a single pass per room
+/// when budget remains (the per-pass budget is shared across rooms checked in
+/// that pass) instead of repeatedly resetting fingerprint-keyed chunk progress
+/// on active rooms.
 pub(crate) const DEFAULT_ROOM_MONITOR_MAX: usize = 20;
 
 /// Default refusal cooldown for rooms refused by the safety gate or delisted on
@@ -122,16 +124,30 @@ pub(crate) fn room_safety_chunks(clean_text: &str, max_chars: usize) -> Vec<Stri
         for line in raw_msgs.lines() {
             let line_chars = line.chars().count();
             if line_chars > body_budget {
+                let chars: Vec<char> = line.chars().collect();
+                let mut pos = 0;
                 if cur_body_chars > 0 {
+                    if cur_body_chars + 1 < body_budget {
+                        cur.push('\n');
+                        cur_body_chars += 1;
+                        let take = (body_budget - cur_body_chars).min(chars.len());
+                        cur.extend(&chars[..take]);
+                        pos = take;
+                    }
                     chunks.push(cur);
                     cur = header.clone();
                     cur_body_chars = 0;
                 }
-                let chars: Vec<char> = line.chars().collect();
-                for piece in chars.chunks(body_budget) {
-                    let mut c = header.clone();
-                    c.extend(piece);
-                    chunks.push(c);
+                while pos < chars.len() {
+                    let take = body_budget.min(chars.len() - pos);
+                    cur.extend(&chars[pos..pos + take]);
+                    cur_body_chars += take;
+                    pos += take;
+                    if cur_body_chars == body_budget {
+                        chunks.push(cur);
+                        cur = header.clone();
+                        cur_body_chars = 0;
+                    }
                 }
                 continue;
             }
@@ -5121,9 +5137,10 @@ exit 1
 
     #[test]
     fn room_safety_chunks_worst_case_window_fits_default_budgets() {
-        // Mirror the snapshot bounds from `atlas-rooms`:
-        // MAX_TITLE = 200, MAX_DESC_BYTES = 4_096, MAX_MSG_BYTES = 16_384,
-        // MAX_SNAPSHOT_MSG_BYTES = 32_768 (`clean.len() + 3` per `"- {m}\n"` line).
+        // Mirror the snapshot bounds from `atlas_rooms::eligibility`:
+        // `atlas_common::MAX_TITLE` (200), `MAX_DESC_BYTES` (4_096),
+        // `MAX_MSG_BYTES` (16_384), and `MAX_SNAPSHOT_MSG_BYTES` (32_768,
+        // charging `clean.len() + 3` per `"- {m}\n"` line).
         const MAX_DESC_BYTES: usize = 4_096;
         const MAX_SNAPSHOT_MSG_BYTES: usize = 32_768;
         let name = "N".repeat(atlas_common::MAX_TITLE);
@@ -5137,9 +5154,9 @@ exit 1
             ),
             (
                 // Worst-case `[REDACTED]` expansion of a 4 KiB description
-                // (`invitation=x` -> `invitation=[REDACTED]`, ~1.75x).
+                // (`&invitation=` -> `&invitation=[REDACTED]`, 12 -> 22 bytes, ~1.833x -> ~7,510 B).
                 "4096B-redacted",
-                format!("{}DESC_TAIL", "d".repeat(7_200 - 9)),
+                format!("{}DESC_TAIL", "d".repeat(7_510 - 9)),
             ),
         ];
         // Include typical lengths, adversarial half-body-budget lengths (1,498..2,898),
@@ -5190,6 +5207,65 @@ exit 1
                 let last_tag = format!("M{:04}_", count - 1);
                 assert!(chunks.iter().any(|c| c.contains(first_tag)));
                 assert!(chunks.iter().any(|c| c.contains(&last_tag)));
+            }
+
+            // Adversarial mixed-length layouts: alternating tiny (1 B) and just-over-chunk
+            // (4,999 B -> 5,001-char line) or just-over-half-chunk (2,501 B) lines, packed
+            // up to the exact 32,768-byte window cap.
+            for &(big_len, tiny_len) in &[(4_999usize, 1usize), (2_501, 1), (5_800, 1)] {
+                let mut lines = Vec::new();
+                let mut used = 0usize;
+                let mut idx = 0usize;
+                loop {
+                    let len = if idx.is_multiple_of(2) {
+                        tiny_len
+                    } else {
+                        big_len
+                    };
+                    let cost = len + 3;
+                    if !lines.is_empty() && used + cost > MAX_SNAPSHOT_MSG_BYTES {
+                        break;
+                    }
+                    used += cost;
+                    let body = if len >= 16 {
+                        let start = format!("X{idx:03}_");
+                        let end = format!("_E{idx:03}");
+                        format!("{start}{}{end}", "z".repeat(len - start.len() - end.len()))
+                    } else {
+                        "a".repeat(len)
+                    };
+                    lines.push(format!("- {body}"));
+                    idx += 1;
+                }
+                let full = format!("{header}\nRecent messages:\n{}", lines.join("\n"));
+                let chunks = room_safety_chunks(&full, LLM_TEXT_CHARS);
+                assert!(
+                    chunks.len() <= 15,
+                    "desc={desc_label} mixed=({big_len},{tiny_len}) count={}: {} chunks exceeded mathematical bound 15",
+                    lines.len(),
+                    chunks.len()
+                );
+                assert!(
+                    chunks.len() <= DEFAULT_ROOM_MONITOR_MAX
+                        && chunks.len() <= DEFAULT_MAX_ATTEMPTS,
+                    "desc={desc_label} mixed=({big_len},{tiny_len}) count={}: {} chunks exceeded default budget",
+                    lines.len(),
+                    chunks.len()
+                );
+                assert!(chunks.iter().all(|c| c.chars().count() <= LLM_TEXT_CHARS));
+                if !desc.is_empty() {
+                    assert!(chunks.iter().any(|c| c.contains("DESC_TAIL")));
+                }
+                // Verify packing preserved every message start/end intact without dropping chars.
+                let joined_bodies: String = chunks
+                    .iter()
+                    .filter_map(|c| c.split_once("\nRecent messages:\n").map(|(_, b)| b))
+                    .collect::<Vec<_>>()
+                    .join("");
+                for i in (1..lines.len()).step_by(2) {
+                    assert!(joined_bodies.contains(&format!("X{i:03}_")));
+                    assert!(joined_bodies.contains(&format!("_E{i:03}")));
+                }
             }
         }
     }

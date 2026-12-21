@@ -149,9 +149,10 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
     headers) in chunks with per-chunk budget reservation/settlement and
     fingerprint-keyed saved chunk progress (resuming across passes while a room
     is unchanged; active rooms whose snapshot changes restart at chunk 0 and fit
-    within a single default pass), using a dedicated per-pass
-    `--room-monitor-max` budget (default 20, sharing `--daily-max` and
-    `--monthly-max`) and fair least-recently-attempted rotation.
+    within a single default pass per room when budget remains), using a
+    dedicated per-pass `--room-monitor-max` budget (default 20, shared across
+    rooms checked in that pass, and sharing `--daily-max` and `--monthly-max`)
+    and fair least-recently-attempted rotation.
   - Rooms failing the general-audience safety gate are delisted (with
     subject/version precondition checks and live-index tombstone verification)
     and placed under a timed refusal cooldown (default 30 days, stored in

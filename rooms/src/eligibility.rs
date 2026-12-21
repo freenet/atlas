@@ -193,10 +193,10 @@ pub struct CrawlerRoomSnapshot {
     /// Author `MemberId` corresponding 1:1 with `messages` when present in the
     /// room state, used for per-member fairness inside a room's daily link cap.
     pub message_authors: Vec<Option<i64>>,
-    /// True when the snapshot is incomplete due to an owner description
-    /// exceeding [`MAX_DESC_BYTES`], a kept message exceeding
-    /// [`MAX_MSG_BYTES`], or an unreadable/malformed/private entry in
-    /// `recent_messages`.
+    /// True when the snapshot is incomplete due to an owner description whose
+    /// sanitized original exceeds [`MAX_DESC_BYTES`], a kept message whose
+    /// sanitized original exceeds [`MAX_MSG_BYTES`], or an
+    /// unreadable/malformed/private entry in `recent_messages`.
     ///
     /// Dropping older visible messages outside the recent-message window
     /// ([`MAX_MESSAGES_READ`](crate::view::MAX_MESSAGES_READ) or
@@ -221,9 +221,10 @@ pub const MAX_MSG_BYTES: usize = 16_384;
 ///
 /// Bounding the recent-message window to 32 KiB keeps LLM safety checks on
 /// active rooms to typically 6 to 9 `LLM_TEXT_CHARS` chunks (6 to 7 with short
-/// headers, 8 to 9 with a 4 KiB owner description, and at most ~15 chunks even
-/// under adversarial message sizing or redaction expansion), fitting within a
-/// single default `--room-monitor-max` (20) or Phase 2 `--max` (20) pass. The
+/// headers, 8 to 9 with a 4 KiB owner description, and at most 15 chunks even
+/// under adversarial mixed-length message sizing and worst-case redaction
+/// expansion), fitting within a single default `--room-monitor-max` (20) or
+/// Phase 2 `--max` (20) pass per room when budget remains. The
 /// window loop defensively keeps at least one newest visible message in case
 /// redaction expands a single message or constants are tuned later. Older
 /// messages outside this window (including later edits to them) are
