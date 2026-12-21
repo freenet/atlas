@@ -193,12 +193,45 @@ pub struct CrawlerRoomSnapshot {
     /// Author `MemberId` corresponding 1:1 with `messages` when present in the
     /// room state, used for per-member fairness inside a room's daily link cap.
     pub message_authors: Vec<Option<i64>>,
-    /// True when the room exceeded inspection bounds (more than
-    /// [`MAX_MESSAGES_READ`](crate::view::MAX_MESSAGES_READ) visible messages,
-    /// a description/message exceeding 1,000 bytes, or an unreadable message
-    /// entry) and text could not be represented in full.
+    /// True when the snapshot is incomplete due to an owner description whose
+    /// sanitized original exceeds [`MAX_DESC_BYTES`], a kept message whose
+    /// sanitized original exceeds [`MAX_MSG_BYTES`], or an
+    /// unreadable/malformed/private entry in `recent_messages`.
+    ///
+    /// Dropping older visible messages outside the recent-message window
+    /// ([`MAX_MESSAGES_READ`](crate::view::MAX_MESSAGES_READ) or
+    /// [`MAX_SNAPSHOT_MSG_BYTES`]) does not set `truncated`.
     pub truncated: bool,
 }
+
+/// Maximum byte length of a room's sanitized owner description before the
+/// snapshot is marked `truncated`. Sized above River's default
+/// `max_room_description` (500 bytes) for rooms with longer owner descriptions.
+pub const MAX_DESC_BYTES: usize = 4_096;
+
+/// Maximum byte length of an individual kept message before it is trimmed and
+/// the snapshot is marked `truncated`. Sized above River's default
+/// `max_message_size` (1,000 bytes) so rooms configured with larger messages
+/// (such as Off Topic with `max_message_size: 8000`) do not falsely truncate.
+pub const MAX_MSG_BYTES: usize = 16_384;
+
+/// Maximum formatted message-line byte budget (`clean.len() + 3` per
+/// `"- {m}\n"` line, excluding header/description lines) for the contiguous
+/// newest-message suffix included in a [`CrawlerRoomSnapshot`].
+///
+/// Bounding the recent-message window to 32 KiB keeps LLM safety checks on
+/// active rooms to typically 6 to 9 `LLM_TEXT_CHARS` chunks (6 to 7 with short
+/// headers, 8 to 9 with a 4 KiB owner description, and at most 15 chunks even
+/// under adversarial mixed-length message sizing and worst-case redaction
+/// expansion), fitting within a single default `--room-monitor-max` (20) or
+/// Phase 2 `--max` (20) pass per room when budget remains. The
+/// window loop defensively keeps at least one newest visible message in case
+/// redaction expands a single message or constants are tuned later. Older
+/// messages outside this window (including later edits to them) are
+/// intentionally omitted without setting `truncated`.
+pub const MAX_SNAPSHOT_MSG_BYTES: usize = 32_768;
+
+const _: () = assert!(MAX_MSG_BYTES + 3 <= MAX_SNAPSHOT_MSG_BYTES);
 
 /// Evaluate a room for crawler inspection and, when eligible, extract a
 /// sanitized public [`CrawlerRoomSnapshot`].
@@ -238,51 +271,64 @@ pub fn inspect_for_crawler_with_submission(
         "Room name: {}",
         redact_invitation_secrets(&desc.name)
     ));
-    // Match River's default `max_message_size` (1,000 bytes) and exceed its
-    // default `max_room_description` (500 bytes) so default-configured rooms
-    // never suffer silent truncation before fingerprinting or safety checks.
-    const MAX_DESC_BYTES: usize = 1_000;
-    const MAX_MSG_BYTES: usize = 1_000;
     let mut truncated = false;
     let view = public_messages_from_state(state);
     let view_truncated = view.truncated;
-    let mut messages = Vec::new();
-    let mut message_authors = Vec::new();
-    {
-        let mut sanitize_then_redact = |raw: &str, cap: usize| -> Option<String> {
-            let (clean_wide, trunc_wide) = sanitize_line_checked(raw, cap.saturating_add(2_048));
-            let clean_wide = clean_wide?;
-            let redacted = redact_invitation_secrets(&clean_wide);
-            if !trunc_wide && clean_wide.len() <= cap {
-                // Original message fits inside `cap`: do not truncate or mark
-                // `truncated` if `[REDACTED]` expanded a short secret past `cap`.
-                return sanitize_line_checked(&redacted, redacted.len()).0;
-            }
-            let (final_text, trunc_redacted) = sanitize_line_checked(&redacted, cap);
-            if trunc_wide || trunc_redacted {
-                truncated = true;
-            }
-            final_text
-        };
-        if let Some(desc_bytes) = cfg
-            .display
-            .description
-            .as_ref()
-            .and_then(|d| d.public_bytes())
-        {
-            if let Ok(raw_desc) = std::str::from_utf8(desc_bytes) {
-                if let Some(clean_desc) = sanitize_then_redact(raw_desc, MAX_DESC_BYTES) {
-                    lines.push(format!("Owner description: {clean_desc}"));
-                }
-            }
+    let sanitize_then_redact = |raw: &str, cap: usize| -> Option<(String, bool)> {
+        let (clean_wide, trunc_wide) = sanitize_line_checked(raw, cap.saturating_add(2_048));
+        let clean_wide = clean_wide?;
+        let redacted = redact_invitation_secrets(&clean_wide);
+        if !trunc_wide && clean_wide.len() <= cap {
+            // Original text fits inside `cap`: do not truncate or mark
+            // `truncated` if `[REDACTED]` expanded a short secret past `cap`.
+            return sanitize_line_checked(&redacted, redacted.len())
+                .0
+                .map(|s| (s, false));
         }
-        for m in view.messages {
-            if let Some(clean) = sanitize_then_redact(&m.text, MAX_MSG_BYTES) {
-                messages.push(clean);
-                message_authors.push(m.author);
+        let (final_text, trunc_redacted) = sanitize_line_checked(&redacted, cap);
+        final_text.map(|s| (s, trunc_wide || trunc_redacted))
+    };
+    if let Some(desc_bytes) = cfg
+        .display
+        .description
+        .as_ref()
+        .and_then(|d| d.public_bytes())
+    {
+        if let Ok(raw_desc) = std::str::from_utf8(desc_bytes) {
+            if let Some((clean_desc, desc_truncated)) =
+                sanitize_then_redact(raw_desc, MAX_DESC_BYTES)
+            {
+                truncated |= desc_truncated;
+                lines.push(format!("Owner description: {clean_desc}"));
             }
         }
     }
+    // Select the contiguous newest suffix of visible messages fitting within
+    // `MAX_SNAPSHOT_MSG_BYTES` (always keeping at least one newest message),
+    // then reverse back into oldest-first order for `messages` / `message_authors`.
+    let mut kept_rev_messages = Vec::new();
+    let mut kept_rev_authors = Vec::new();
+    let mut used_msg_bytes: usize = 0;
+    for m in view.messages.into_iter().rev() {
+        let Some((clean, msg_truncated)) = sanitize_then_redact(&m.text, MAX_MSG_BYTES) else {
+            continue;
+        };
+        // Each message renders as "- {m}\n" in `text` (+3 bytes).
+        let cost = clean.len().saturating_add(3);
+        if !kept_rev_messages.is_empty()
+            && used_msg_bytes.saturating_add(cost) > MAX_SNAPSHOT_MSG_BYTES
+        {
+            break;
+        }
+        used_msg_bytes = used_msg_bytes.saturating_add(cost);
+        truncated |= msg_truncated;
+        kept_rev_messages.push(clean);
+        kept_rev_authors.push(m.author);
+    }
+    kept_rev_messages.reverse();
+    kept_rev_authors.reverse();
+    let messages = kept_rev_messages;
+    let message_authors = kept_rev_authors;
     truncated |= view_truncated;
     if !messages.is_empty() {
         lines.push("Recent messages:".to_string());

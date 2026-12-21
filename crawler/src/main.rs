@@ -162,6 +162,8 @@ const FETCH_TIMEOUT_SECS: u64 = 15;
 /// override must be a chat model that supports both.
 const DEFAULT_LLM_MODEL: &str = "gpt-4.1-mini";
 
+/// Default max LLM-billed attempts per run (`--max`).
+const DEFAULT_MAX_ATTEMPTS: usize = 20;
 /// Hard ceiling on Atlas LLM spend per calendar month, in US dollars.
 const DEFAULT_MONTHLY_MAX_USD: f64 = 30.0;
 
@@ -399,7 +401,7 @@ struct Cli {
     #[arg(long)]
     quarantine: Option<PathBuf>,
     /// Max LLM-billed attempts per run.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = DEFAULT_MAX_ATTEMPTS)]
     max: usize,
     /// Hard ceiling on LLM spend per CALENDAR MONTH, in US dollars. Priced from
     /// the token counts OpenAI reports, persisted, and enforced across runs, so

@@ -3,7 +3,7 @@
 //! Covers two responsibilities for `[Room]` entries in the index:
 //! 1. Periodic `atlasctl room-refresh` + content-safety recheck on every live
 //!    indexed room via `atlasctl room-inspect --include-indexed`: quiet rooms
-//!    with an unchanged full-snapshot BLAKE3 fingerprint skip at zero LLM token
+//!    with an unchanged windowed-snapshot BLAKE3 fingerprint skip at zero LLM token
 //!    cost; rooms with new messages pass through chunked general-audience LLM
 //!    safety checks and are immediately delisted (with a timed refusal cooldown)
 //!    on failure.
@@ -18,8 +18,13 @@ pub(crate) const DEFAULT_ROOM_DAILY_CAP: usize = 8;
 
 /// Default dedicated per-pass LLM attempt budget for indexed-room safety
 /// rechecks (independent of Phase 2's `--max`, sharing `--daily-max` and
-/// `--monthly-max`).
-pub(crate) const DEFAULT_ROOM_MONITOR_MAX: usize = 10;
+/// `--monthly-max`). Sized to match Phase 2's default `--max` (20) so even a
+/// worst-case 32 KiB windowed snapshot with a 4 KiB owner description (at most
+/// 15 chunks, ~6 to 9 chunks typically) completes in a single pass per room
+/// when budget remains (the per-pass budget is shared across rooms checked in
+/// that pass) instead of repeatedly resetting fingerprint-keyed chunk progress
+/// on active rooms.
+pub(crate) const DEFAULT_ROOM_MONITOR_MAX: usize = 20;
 
 /// Default refusal cooldown for rooms refused by the safety gate or delisted on
 /// room content recheck (30 days).
@@ -72,20 +77,23 @@ fn room_content_failure_backoff_secs(count: u32) -> u64 {
     }
 }
 
-/// Full-text cryptographic fingerprint of a room's redacted snapshot (room name,
-/// owner description, and every inspected public message, never truncated to
-/// `LLM_TEXT_CHARS`).
+/// Full-text cryptographic fingerprint of a room's redacted windowed snapshot
+/// (room name, owner description, and every message in the inspected
+/// recent-message window, never truncated to `LLM_TEXT_CHARS`).
 pub(crate) fn room_fingerprint(clean_text: &str) -> String {
     blake3::hash(clean_text.as_bytes()).to_hex().to_string()
 }
 
 /// Split a room's full redacted snapshot into `<= max_chars`-character chunks
 /// so `describe_llm` never silently drops older messages or the tail of a long
-/// owner description. Every message chunk carries the room header prefix as
-/// context, and if the header itself exceeds that prefix budget, full header
-/// chunks are emitted first so every character of `clean_text` appears verbatim
-/// in at least one chunk.
+/// owner description. Every message chunk carries a bounded room header prefix
+/// (at most `min(max_chars / 2, 1_000)` characters including the marker) as
+/// context, leaving ~5,000 characters per chunk for messages at `LLM_TEXT_CHARS`;
+/// if the header itself exceeds that prefix budget, full header chunks are
+/// emitted first so every character of `clean_text` appears verbatim in at least
+/// one chunk.
 pub(crate) fn room_safety_chunks(clean_text: &str, max_chars: usize) -> Vec<String> {
+    const MAX_REPEATED_HEADER_CHARS: usize = 1_000;
     let max_chars = max_chars.max(64);
     if clean_text.chars().count() <= max_chars {
         return vec![clean_text.to_string()];
@@ -94,7 +102,10 @@ pub(crate) fn room_safety_chunks(clean_text: &str, max_chars: usize) -> Vec<Stri
     const MARKER: &str = "\nRecent messages:\n";
     if let Some((raw_header, raw_msgs)) = clean_text.split_once(MARKER) {
         let marker_chars = MARKER.chars().count();
-        let header_budget = (max_chars / 2).saturating_sub(marker_chars).max(16);
+        let header_budget = (max_chars / 2)
+            .min(MAX_REPEATED_HEADER_CHARS)
+            .saturating_sub(marker_chars)
+            .max(16);
         let raw_header_chars: Vec<char> = raw_header.chars().collect();
         let mut chunks: Vec<String> = Vec::new();
         if raw_header_chars.len() > header_budget {
@@ -113,16 +124,30 @@ pub(crate) fn room_safety_chunks(clean_text: &str, max_chars: usize) -> Vec<Stri
         for line in raw_msgs.lines() {
             let line_chars = line.chars().count();
             if line_chars > body_budget {
+                let chars: Vec<char> = line.chars().collect();
+                let mut pos = 0;
                 if cur_body_chars > 0 {
+                    if cur_body_chars + 1 < body_budget {
+                        cur.push('\n');
+                        cur_body_chars += 1;
+                        let take = (body_budget - cur_body_chars).min(chars.len());
+                        cur.extend(&chars[..take]);
+                        pos = take;
+                    }
                     chunks.push(cur);
                     cur = header.clone();
                     cur_body_chars = 0;
                 }
-                let chars: Vec<char> = line.chars().collect();
-                for piece in chars.chunks(body_budget) {
-                    let mut c = header.clone();
-                    c.extend(piece);
-                    chunks.push(c);
+                while pos < chars.len() {
+                    let take = body_budget.min(chars.len() - pos);
+                    cur.extend(&chars[pos..pos + take]);
+                    cur_body_chars += take;
+                    pos += take;
+                    if cur_body_chars == body_budget {
+                        chunks.push(cur);
+                        cur = header.clone();
+                        cur_body_chars = 0;
+                    }
                 }
                 continue;
             }
@@ -1083,8 +1108,8 @@ where
 
     if truncated {
         bail!(
-            "room {canon_loc} snapshot truncated (more visible messages than the \
-             inspection window); refusing to auto-index unverified history"
+            "room {canon_loc} snapshot truncated (oversized description/message or \
+             unreadable message entry); refusing to auto-index incomplete snapshot"
         );
     }
 
@@ -1902,15 +1927,16 @@ where
             }
             if !room_safe {
                 // Never vouch links from a room that failed or could not complete
-                // the full-snapshot safety check.
+                // the windowed-snapshot safety check.
                 continue;
             }
             if truncated {
-                // Every inspected message passed safety, but older visible
-                // messages were dropped by the inspection window: never vouch
-                // links or auto-reclassify an incomplete room snapshot.
+                // Every inspected message passed safety, but the snapshot is
+                // incomplete (oversized description/message or unreadable
+                // entry): never vouch links or auto-reclassify an incomplete
+                // room snapshot.
                 let reason =
-                    "room snapshot truncated (more visible messages than inspection window); skipping link vouching and auto-reclassification";
+                    "room snapshot truncated (oversized description/message or unreadable entry); skipping link vouching and auto-reclassification";
                 if !decisions.record(&e.locator, Outcome::FlaggedOnRecheck, reason, now) {
                     eprintln!(
                         "  room monitor: {} snapshot truncated but decision log is unwritable; leaving unflagged to retry",
@@ -1960,7 +1986,7 @@ where
             monitor.save();
         }
 
-        // Healthy indexed room (every visible message in the room verified):
+        // Healthy indexed room (recent-message snapshot verified):
         // extract `?room=` and `open#` links in per-member round-robin order
         // under the per-room rolling 24h cap.
         let author_key = format!("room:{owner}");
@@ -5107,5 +5133,140 @@ exit 1
         assert!(chunks2.len() >= 2);
         assert!(chunks2.iter().all(|c| c.chars().count() <= 70));
         assert!(chunks2.iter().any(|c| c.contains("_END")));
+    }
+
+    #[test]
+    fn room_safety_chunks_worst_case_window_fits_default_budgets() {
+        // Mirror the snapshot bounds from `atlas_rooms::eligibility`:
+        // `atlas_common::MAX_TITLE` (200), `MAX_DESC_BYTES` (4_096),
+        // `MAX_MSG_BYTES` (16_384), and `MAX_SNAPSHOT_MSG_BYTES` (32_768,
+        // charging `clean.len() + 3` per `"- {m}\n"` line).
+        const MAX_DESC_BYTES: usize = 4_096;
+        const MAX_SNAPSHOT_MSG_BYTES: usize = 32_768;
+        let name = "N".repeat(atlas_common::MAX_TITLE);
+
+        let desc_cases: [(&str, String); 4] = [
+            ("empty", String::new()),
+            ("500B", format!("{}DESC_TAIL", "d".repeat(500 - 9))),
+            (
+                "4096B",
+                format!("{}DESC_TAIL", "d".repeat(MAX_DESC_BYTES - 9)),
+            ),
+            (
+                // Worst-case `[REDACTED]` expansion of a 4 KiB description
+                // (`&invitation=` -> `&invitation=[REDACTED]`, 12 -> 22 bytes, ~1.833x -> ~7,510 B).
+                "4096B-redacted",
+                format!("{}DESC_TAIL", "d".repeat(7_510 - 9)),
+            ),
+        ];
+        // Include typical lengths, adversarial half-body-budget lengths (1,498..2,898),
+        // the single max-size message (16,384 B), and a single redaction-expanded
+        // message (30,000 B, kept via the "at least one newest message" fallback).
+        let msg_lens = [
+            100usize, 500, 1_000, 1_498, 1_888, 2_498, 2_898, 16_384, 30_000,
+        ];
+
+        for (desc_label, desc) in &desc_cases {
+            let header = if desc.is_empty() {
+                format!("River public chat room\nRoom name: {name}")
+            } else {
+                format!("River public chat room\nRoom name: {name}\nOwner description: {desc}")
+            };
+            for &msg_len in &msg_lens {
+                let cost = msg_len + 3;
+                let count = (MAX_SNAPSHOT_MSG_BYTES / cost).max(1);
+                let mut lines = Vec::with_capacity(count);
+                for i in 0..count {
+                    let tag = format!("M{i:04}_");
+                    let pad = msg_len.saturating_sub(tag.len());
+                    lines.push(format!("- {tag}{}", "x".repeat(pad)));
+                }
+                let full = format!("{header}\nRecent messages:\n{}", lines.join("\n"));
+                let chunks = room_safety_chunks(&full, LLM_TEXT_CHARS);
+                assert!(
+                    chunks.len() <= DEFAULT_ROOM_MONITOR_MAX,
+                    "desc={desc_label} msg_len={msg_len} count={count}: {} chunks exceeded DEFAULT_ROOM_MONITOR_MAX ({DEFAULT_ROOM_MONITOR_MAX})",
+                    chunks.len()
+                );
+                assert!(
+                    chunks.len() <= DEFAULT_MAX_ATTEMPTS,
+                    "desc={desc_label} msg_len={msg_len} count={count}: {} chunks exceeded DEFAULT_MAX_ATTEMPTS ({DEFAULT_MAX_ATTEMPTS})",
+                    chunks.len()
+                );
+                assert!(
+                    chunks.iter().all(|c| c.chars().count() <= LLM_TEXT_CHARS),
+                    "desc={desc_label} msg_len={msg_len}: chunk exceeded LLM_TEXT_CHARS"
+                );
+                if !desc.is_empty() {
+                    assert!(
+                        chunks.iter().any(|c| c.contains("DESC_TAIL")),
+                        "desc={desc_label} msg_len={msg_len}: lost description tail"
+                    );
+                }
+                let first_tag = "M0000_";
+                let last_tag = format!("M{:04}_", count - 1);
+                assert!(chunks.iter().any(|c| c.contains(first_tag)));
+                assert!(chunks.iter().any(|c| c.contains(&last_tag)));
+            }
+
+            // Adversarial mixed-length layouts: alternating tiny (1 B) and just-over-chunk
+            // (4,999 B -> 5,001-char line) or just-over-half-chunk (2,501 B) lines, packed
+            // up to the exact 32,768-byte window cap.
+            for &(big_len, tiny_len) in &[(4_999usize, 1usize), (2_501, 1), (5_800, 1)] {
+                let mut lines = Vec::new();
+                let mut used = 0usize;
+                let mut idx = 0usize;
+                loop {
+                    let len = if idx.is_multiple_of(2) {
+                        tiny_len
+                    } else {
+                        big_len
+                    };
+                    let cost = len + 3;
+                    if !lines.is_empty() && used + cost > MAX_SNAPSHOT_MSG_BYTES {
+                        break;
+                    }
+                    used += cost;
+                    let body = if len >= 16 {
+                        let start = format!("X{idx:03}_");
+                        let end = format!("_E{idx:03}");
+                        format!("{start}{}{end}", "z".repeat(len - start.len() - end.len()))
+                    } else {
+                        "a".repeat(len)
+                    };
+                    lines.push(format!("- {body}"));
+                    idx += 1;
+                }
+                let full = format!("{header}\nRecent messages:\n{}", lines.join("\n"));
+                let chunks = room_safety_chunks(&full, LLM_TEXT_CHARS);
+                assert!(
+                    chunks.len() <= 15,
+                    "desc={desc_label} mixed=({big_len},{tiny_len}) count={}: {} chunks exceeded mathematical bound 15",
+                    lines.len(),
+                    chunks.len()
+                );
+                assert!(
+                    chunks.len() <= DEFAULT_ROOM_MONITOR_MAX
+                        && chunks.len() <= DEFAULT_MAX_ATTEMPTS,
+                    "desc={desc_label} mixed=({big_len},{tiny_len}) count={}: {} chunks exceeded default budget",
+                    lines.len(),
+                    chunks.len()
+                );
+                assert!(chunks.iter().all(|c| c.chars().count() <= LLM_TEXT_CHARS));
+                if !desc.is_empty() {
+                    assert!(chunks.iter().any(|c| c.contains("DESC_TAIL")));
+                }
+                // Verify packing preserved every message start/end intact without dropping chars.
+                let joined_bodies: String = chunks
+                    .iter()
+                    .filter_map(|c| c.split_once("\nRecent messages:\n").map(|(_, b)| b))
+                    .collect::<Vec<_>>()
+                    .join("");
+                for i in (1..lines.len()).step_by(2) {
+                    assert!(joined_bodies.contains(&format!("X{i:03}_")));
+                    assert!(joined_bodies.contains(&format!("_E{i:03}")));
+                }
+            }
+        }
     }
 }

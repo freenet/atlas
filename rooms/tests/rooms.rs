@@ -2127,7 +2127,34 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
     assert!(!snap.text.contains("ORPHAN_EDIT_SHOULD_NOT_APPEAR"));
     assert!(!snap.text.contains("EDITED_THEN_DELETED_B"));
 
-    // 4. River-default 100-message room (100 messages of 900 bytes each) does NOT truncate.
+    // 4. River-default 100-message room: 100 typical messages fit in full,
+    //    while 100 x 900-byte messages (~90 KB) window cleanly to the newest
+    //    messages fitting inside MAX_SNAPSHOT_MSG_BYTES without setting truncated.
+    let body_200 = "x".repeat(200);
+    let msgs_100_typ: Vec<AuthMsg> = (0..100u32)
+        .map(|i| {
+            wrap(
+                i as i64,
+                format!("sig-t-{i}").into_bytes(),
+                1,
+                cbor(&TextMsg { text: &body_200 }),
+            )
+        })
+        .collect();
+    let state_100_typ = cbor(&RichState {
+        configuration: Auth {
+            configuration: cfg.clone(),
+            signature: sig,
+        },
+        recent_messages: MsgsWrap {
+            messages: msgs_100_typ,
+        },
+    });
+    let (_, snap_100_typ) = inspect_for_crawler_with_submission(&vk, &state_100_typ, false);
+    let snap_100_typ = snap_100_typ.expect("100-typical-msg snapshot");
+    assert_eq!(snap_100_typ.messages.len(), 100);
+    assert!(!snap_100_typ.truncated);
+
     let body_900 = "x".repeat(900);
     let msgs_100: Vec<AuthMsg> = (0..100u32)
         .map(|i| {
@@ -2148,11 +2175,17 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
     });
     let (_, snap_100) = inspect_for_crawler_with_submission(&vk, &state_100, false);
     let snap_100 = snap_100.expect("100-msg snapshot");
-    assert_eq!(snap_100.messages.len(), 100);
+    let expected_900_kept = atlas_rooms::eligibility::MAX_SNAPSHOT_MSG_BYTES / (900 + 3);
+    assert_eq!(snap_100.messages.len(), expected_900_kept);
+    assert_eq!(
+        snap_100.message_authors[0],
+        Some((100 - expected_900_kept) as i64)
+    );
+    assert_eq!(snap_100.message_authors[expected_900_kept - 1], Some(99));
     assert!(!snap_100.truncated);
 
-    // 5. Exactly MAX_MESSAGES_READ visible messages do NOT truncate, while
-    //    MAX_MESSAGES_READ + 1 drops the OLDEST message and sets `truncated = true`.
+    // 5. Exactly MAX_MESSAGES_READ visible messages AND MAX_MESSAGES_READ + 1
+    //    both keep the newest MAX_MESSAGES_READ messages without setting `truncated`.
     let cap = atlas_rooms::view::MAX_MESSAGES_READ;
     let msgs_at_cap: Vec<AuthMsg> = (0..cap)
         .map(|i| {
@@ -2206,7 +2239,7 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
     assert_eq!(snap_over_cap.messages.len(), cap);
     assert_eq!(snap_over_cap.messages[0], "msg-1");
     assert_eq!(snap_over_cap.messages[cap - 1], format!("msg-{cap}"));
-    assert!(snap_over_cap.truncated);
+    assert!(!snap_over_cap.truncated);
 
     // 5b. MAX_MESSAGES_READ + 1 base messages + 1 same-author delete -> MAX_MESSAGES_READ visible, NOT truncated.
     let mut msgs_cap_del: Vec<AuthMsg> = (0..=cap)
@@ -2249,7 +2282,27 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
     assert_eq!(snap_cap_del.messages[0], "kept-1");
     assert!(!snap_cap_del.truncated);
 
+    // 6. A 1,050-byte message fits within MAX_MSG_BYTES (not truncated), while
+    //    a message > MAX_MSG_BYTES sets `truncated = true`.
     let body_1050 = "y".repeat(1_050);
+    let state_1050_msg = cbor(&RichState {
+        configuration: Auth {
+            configuration: cfg.clone(),
+            signature: sig,
+        },
+        recent_messages: MsgsWrap {
+            messages: vec![wrap(
+                1,
+                b"mid-sig".to_vec(),
+                1,
+                cbor(&TextMsg { text: &body_1050 }),
+            )],
+        },
+    });
+    let (_, snap_1050) = inspect_for_crawler_with_submission(&vk, &state_1050_msg, false);
+    assert!(!snap_1050.expect("1050-byte msg snapshot").truncated);
+
+    let body_over_max = "y".repeat(atlas_rooms::eligibility::MAX_MSG_BYTES + 50);
     let state_long_msg = cbor(&RichState {
         configuration: Auth {
             configuration: cfg,
@@ -2260,7 +2313,9 @@ fn public_messages_two_pass_projection_matches_river_and_tracks_truncation() {
                 1,
                 b"long-sig".to_vec(),
                 1,
-                cbor(&TextMsg { text: &body_1050 }),
+                cbor(&TextMsg {
+                    text: &body_over_max,
+                }),
             )],
         },
     });
@@ -2481,20 +2536,49 @@ fn inspect_marks_incomplete_shapes_truncated_and_handles_redaction_and_edge_case
     let sk = SigningKey::from_bytes(&[91u8; 32]);
     let vk = sk.verifying_key();
 
-    // 0. Description > 1,000 bytes sets `truncated = true`.
-    let long_desc = "d".repeat(1_050);
-    let mut cfg_ld = cfg(
-        1,
-        Pm::Public,
-        public_text("Edge Room"),
-        Some(public_text(&long_desc)),
+    // 0. Description == MAX_DESC_BYTES does NOT truncate; MAX_DESC_BYTES + 1 sets `truncated = true`.
+    let make_desc_state = |desc_text: &str| -> Vec<u8> {
+        let mut c = cfg(
+            1,
+            Pm::Public,
+            public_text("Edge Room"),
+            Some(public_text(desc_text)),
+        );
+        c.public_admission = Some(Policy { listed: true });
+        let mut raw = Vec::new();
+        ciborium::ser::into_writer(&c, &mut raw).unwrap();
+        let sig = sk.sign(&raw);
+        let sig_bytes: Vec<Value> = sig
+            .to_bytes()
+            .iter()
+            .map(|&b| Value::Integer(b.into()))
+            .collect();
+        let cfg_val: Value = ciborium::de::from_reader(raw.as_slice()).unwrap();
+        let auth_cfg = Value::Map(vec![
+            (Value::Text("configuration".into()), cfg_val),
+            (Value::Text("signature".into()), Value::Array(sig_bytes)),
+        ]);
+        cbor(&Value::Map(vec![
+            (Value::Text("configuration".into()), auth_cfg),
+            (
+                Value::Text("recent_messages".into()),
+                Value::Map(vec![(Value::Text("messages".into()), Value::Array(vec![]))]),
+            ),
+        ]))
+    };
+    let max_desc = "d".repeat(atlas_rooms::eligibility::MAX_DESC_BYTES);
+    let (_, snap_ok_desc) =
+        inspect_for_crawler_with_submission(&vk, &make_desc_state(&max_desc), false);
+    assert!(
+        !snap_ok_desc.expect("max desc").truncated,
+        "description == MAX_DESC_BYTES must not set truncated"
     );
-    cfg_ld.public_admission = Some(Policy { listed: true });
-    let state_long_desc = signed_state(&sk, cfg_ld);
-    let (_, snap_ld) = inspect_for_crawler_with_submission(&vk, &state_long_desc, false);
+    let long_desc = "d".repeat(atlas_rooms::eligibility::MAX_DESC_BYTES + 1);
+    let (_, snap_ld) =
+        inspect_for_crawler_with_submission(&vk, &make_desc_state(&long_desc), false);
     assert!(
         snap_ld.expect("long desc").truncated,
-        "description > 1,000 bytes must set truncated"
+        "description > MAX_DESC_BYTES must set truncated"
     );
 
     // Base signed configuration with short description.
@@ -2537,10 +2621,11 @@ fn inspect_marks_incomplete_shapes_truncated_and_handles_redaction_and_edge_case
         "unrecognized recent_messages shape must fail closed as truncated"
     );
 
-    // 2. Redacting a short invitation secret near the 1,000-byte mark must NOT spuriously set truncated.
-    let mut near_cap = "a".repeat(980);
+    // 2. Redacting a short invitation secret near MAX_MSG_BYTES (pushing redacted length past
+    //    MAX_MSG_BYTES) must NOT spuriously set truncated.
+    let mut near_cap = "a".repeat(atlas_rooms::eligibility::MAX_MSG_BYTES - 15);
     near_cap.push_str(" ?invitation=ab");
-    assert!(near_cap.len() <= 1_000);
+    assert_eq!(near_cap.len(), atlas_rooms::eligibility::MAX_MSG_BYTES);
     let pub_msg = |author: Option<i64>, sig_val: Value, ct: u32, data: Vec<u8>| -> Value {
         let mut msg_fields = vec![(
             Value::Text("content".into()),
@@ -2926,10 +3011,10 @@ fn public_messages_two_pass_fail_closed_edge_cases_and_long_secret_redaction() {
     );
     assert!(snap_del_rep.unwrap().messages.is_empty());
 
-    // 6. Invitation secret inside a >1000-byte message: redacted AND truncated == true.
+    // 6. Invitation secret inside a >MAX_MSG_BYTES message: redacted AND truncated == true.
     let long_secret = format!(
         "join ?invitation=TOP_SECRET_INVITE_999 {}",
-        "x".repeat(1_050)
+        "x".repeat(atlas_rooms::eligibility::MAX_MSG_BYTES + 50)
     );
     let (_, snap_long_sec) = inspect_for_crawler_with_submission(
         &vk,
@@ -2948,4 +3033,304 @@ fn public_messages_two_pass_fail_closed_edge_cases_and_long_secret_redaction() {
     assert!(snap_long_sec.truncated);
     assert!(!snap_long_sec.text.contains("TOP_SECRET_INVITE_999"));
     assert!(snap_long_sec.text.contains("[REDACTED]"));
+}
+
+#[test]
+fn inspect_windows_newest_messages_within_byte_budget_without_false_truncation() {
+    use atlas_rooms::eligibility::{
+        inspect_for_crawler_with_submission, MAX_DESC_BYTES, MAX_MSG_BYTES, MAX_SNAPSHOT_MSG_BYTES,
+    };
+    use ciborium::Value;
+
+    const {
+        assert!(MAX_DESC_BYTES >= 2_500);
+        assert!(MAX_MSG_BYTES >= 8_000);
+        assert!(MAX_SNAPSHOT_MSG_BYTES >= MAX_MSG_BYTES + 3);
+    }
+
+    let cbor = |v: &Value| -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(v, &mut out).unwrap();
+        out
+    };
+    let sk = SigningKey::from_bytes(&[97u8; 32]);
+    let vk = sk.verifying_key();
+
+    let make_auth_cfg = |desc: &str| -> Value {
+        let mut c = cfg(
+            1,
+            Pm::Public,
+            public_text("Off Topic Regression"),
+            Some(public_text(desc)),
+        );
+        c.public_admission = Some(Policy { listed: true });
+        let mut signed = Vec::new();
+        ciborium::ser::into_writer(&c, &mut signed).unwrap();
+        let sig = sk.sign(&signed);
+        let sig_bytes: Vec<Value> = sig
+            .to_bytes()
+            .iter()
+            .map(|&b| Value::Integer(b.into()))
+            .collect();
+        let cfg_val: Value = ciborium::de::from_reader(signed.as_slice()).unwrap();
+        Value::Map(vec![
+            (Value::Text("configuration".into()), cfg_val),
+            (Value::Text("signature".into()), Value::Array(sig_bytes)),
+        ])
+    };
+    let pub_msg = |author: i64, sig: &[u8], text: &str| -> Value {
+        let data = cbor(&Value::Map(vec![(
+            Value::Text("text".into()),
+            Value::Text(text.into()),
+        )]));
+        Value::Map(vec![
+            (
+                Value::Text("message".into()),
+                Value::Map(vec![
+                    (
+                        Value::Text("content".into()),
+                        Value::Map(vec![(
+                            Value::Text("Public".into()),
+                            Value::Map(vec![
+                                (Value::Text("content_type".into()), Value::Integer(1.into())),
+                                (Value::Text("data".into()), Value::Bytes(data)),
+                            ]),
+                        )]),
+                    ),
+                    (Value::Text("author".into()), Value::Integer(author.into())),
+                ]),
+            ),
+            (Value::Text("signature".into()), Value::Bytes(sig.to_vec())),
+        ])
+    };
+    let make_state = |auth_cfg: &Value, msgs: Vec<Value>| -> Vec<u8> {
+        cbor(&Value::Map(vec![
+            (Value::Text("configuration".into()), auth_cfg.clone()),
+            (
+                Value::Text("recent_messages".into()),
+                Value::Map(vec![(Value::Text("messages".into()), Value::Array(msgs))]),
+            ),
+        ]))
+    };
+
+    let auth_cfg = make_auth_cfg("Long active chat room");
+
+    // 1. Over MAX_MESSAGES_READ (1,005 short messages): keeps newest 1,000, truncated == false.
+    let cap = atlas_rooms::view::MAX_MESSAGES_READ;
+    let msgs_over: Vec<Value> = (0..(cap + 5))
+        .map(|i| pub_msg(i as i64, format!("s-{i}").as_bytes(), &format!("m-{i}")))
+        .collect();
+    let (_, snap_over) =
+        inspect_for_crawler_with_submission(&vk, &make_state(&auth_cfg, msgs_over), false);
+    let snap_over = snap_over.expect("over-cap snapshot");
+    assert!(
+        !snap_over.truncated,
+        "exceeding MAX_MESSAGES_READ with valid history must inspect newest window without setting truncated"
+    );
+    assert_eq!(snap_over.messages.len(), cap);
+    assert_eq!(snap_over.messages[0], "m-5");
+    assert_eq!(snap_over.messages[cap - 1], format!("m-{}", cap + 4));
+    assert_eq!(snap_over.message_authors[0], Some(5));
+    assert_eq!(snap_over.message_authors[cap - 1], Some((cap + 4) as i64));
+
+    // 2. Active room exceeding MAX_SNAPSHOT_MSG_BYTES (like live Off Topic ~90 KB):
+    //    selects the contiguous newest suffix fitting within MAX_SNAPSHOT_MSG_BYTES, truncated == false.
+    let msgs_big: Vec<Value> = (0..1_000usize)
+        .map(|i| {
+            let body = format!("msg-{i:04}-{}", "a".repeat(87)); // 96 bytes + 3 = 99 bytes each
+            pub_msg(i as i64, format!("b-{i}").as_bytes(), &body)
+        })
+        .collect();
+    let (_, snap_big) =
+        inspect_for_crawler_with_submission(&vk, &make_state(&auth_cfg, msgs_big), false);
+    let snap_big = snap_big.expect("byte-capped snapshot");
+    assert!(!snap_big.truncated);
+    let expected_kept = MAX_SNAPSHOT_MSG_BYTES / (96 + 3); // 32,768 / 99 = 330
+    assert_eq!(snap_big.messages.len(), expected_kept);
+    assert_eq!(snap_big.message_authors.len(), expected_kept);
+    assert!(snap_big.messages[0].starts_with(&format!("msg-{:04}-", 1_000 - expected_kept)));
+    assert!(snap_big.messages[expected_kept - 1].starts_with("msg-0999-"));
+    assert_eq!(
+        snap_big.message_authors[0],
+        Some((1_000 - expected_kept) as i64)
+    );
+    assert_eq!(snap_big.message_authors[expected_kept - 1], Some(999));
+    let total_cost: usize = snap_big.messages.iter().map(|m| m.len() + 3).sum();
+    assert!(total_cost <= MAX_SNAPSHOT_MSG_BYTES);
+    // `text` renders messages newest-first.
+    let pos_newest = snap_big.text.find("msg-0999-").expect("newest in text");
+    let pos_oldest = snap_big
+        .text
+        .find(&format!("msg-{:04}-", 1_000 - expected_kept))
+        .expect("oldest kept in text");
+    assert!(pos_newest < pos_oldest);
+    assert!(!snap_big
+        .text
+        .contains(&format!("msg-{:04}-", 1_000 - expected_kept - 1)));
+
+    // 3. Exact byte-budget boundary: two messages totaling exactly MAX_SNAPSHOT_MSG_BYTES both fit;
+    //    adding 1 byte drops the older message without setting `truncated`.
+    let half_fit = "e".repeat((MAX_SNAPSHOT_MSG_BYTES / 2) - 3); // cost = 16,384 each -> sum = 32,768
+    let (_, snap_exact) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state(
+            &auth_cfg,
+            vec![
+                pub_msg(1, b"ex1", &half_fit),
+                pub_msg(2, b"ex2", "   \n\t  "), // whitespace-only skipped without breaking window
+                pub_msg(3, b"ex3", &half_fit),
+            ],
+        ),
+        false,
+    );
+    let snap_exact = snap_exact.expect("exact budget");
+    assert!(!snap_exact.truncated);
+    assert_eq!(snap_exact.messages.len(), 2);
+    assert_eq!(snap_exact.message_authors, vec![Some(1), Some(3)]);
+
+    let half_plus_one = "e".repeat((MAX_SNAPSHOT_MSG_BYTES / 2) - 2); // cost = 16,385 -> sum = 32,769
+    let (_, snap_one_over) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state(
+            &auth_cfg,
+            vec![
+                pub_msg(1, b"eo1", &half_fit),
+                pub_msg(2, b"eo2", &half_plus_one),
+            ],
+        ),
+        false,
+    );
+    let snap_one_over = snap_one_over.expect("one byte over budget");
+    assert!(!snap_one_over.truncated);
+    assert_eq!(snap_one_over.messages.len(), 1);
+    assert_eq!(snap_one_over.message_authors, vec![Some(2)]);
+
+    // 4. Window stops contiguously when the next older message does not fit (never skips over it
+    //    to pull in an even older shorter message).
+    let filler = "f".repeat(16_370); // cost 16,373 -> two cost 32,746 (22 bytes left)
+    let msgs_gap = vec![
+        pub_msg(1, b"g1", "tiny"),           // cost 7 (would fit if skipped!)
+        pub_msg(2, b"g2", &"m".repeat(100)), // cost 103 (does not fit in remaining 22 bytes)
+        pub_msg(3, b"g3", &filler),
+        pub_msg(4, b"g4", &filler),
+    ];
+    let (_, snap_gap) =
+        inspect_for_crawler_with_submission(&vk, &make_state(&auth_cfg, msgs_gap), false);
+    let snap_gap = snap_gap.expect("contiguous window");
+    assert!(!snap_gap.truncated);
+    assert_eq!(snap_gap.messages.len(), 2);
+    assert_eq!(snap_gap.message_authors, vec![Some(3), Some(4)]);
+    assert!(!snap_gap.text.contains("tiny"));
+
+    // 5. An oversized (>MAX_MSG_BYTES) OLD message outside MAX_SNAPSHOT_MSG_BYTES does NOT set
+    //    `truncated = true`, while an oversized kept message DOES.
+    let huge = "h".repeat(MAX_MSG_BYTES + 500);
+    let msgs_old_huge = vec![
+        pub_msg(1, b"oh1", &huge),
+        pub_msg(2, b"oh2", &filler),
+        pub_msg(3, b"oh3", &filler),
+    ];
+    let (_, snap_old_huge) =
+        inspect_for_crawler_with_submission(&vk, &make_state(&auth_cfg, msgs_old_huge), false);
+    let snap_old_huge = snap_old_huge.expect("old huge excluded");
+    assert!(
+        !snap_old_huge.truncated,
+        "oversized old message outside snapshot byte window must not set truncated"
+    );
+    assert_eq!(snap_old_huge.messages.len(), 2);
+
+    let msgs_new_huge = vec![pub_msg(1, b"nh1", "ok"), pub_msg(2, b"nh2", &huge)];
+    let (_, snap_new_huge) =
+        inspect_for_crawler_with_submission(&vk, &make_state(&auth_cfg, msgs_new_huge), false);
+    let snap_new_huge = snap_new_huge.expect("new huge kept");
+    assert!(
+        snap_new_huge.truncated,
+        "oversized kept message (>MAX_MSG_BYTES) must set truncated"
+    );
+    assert_eq!(snap_new_huge.messages.len(), 2);
+
+    // 6. Raised limits: 2,500-byte description and 4,000-byte message do NOT truncate;
+    //    MAX_DESC_BYTES + 1 description DOES truncate.
+    let auth_cfg_2500 = make_auth_cfg(&"d".repeat(2_500));
+    let (_, snap_2500) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state(&auth_cfg_2500, vec![pub_msg(1, b"m4k", &"x".repeat(4_000))]),
+        false,
+    );
+    let snap_2500 = snap_2500.expect("2500 desc + 4000 msg");
+    assert!(!snap_2500.truncated);
+
+    let auth_cfg_over = make_auth_cfg(&"d".repeat(MAX_DESC_BYTES + 1));
+    let (_, snap_over_desc) =
+        inspect_for_crawler_with_submission(&vk, &make_state(&auth_cfg_over, vec![]), false);
+    assert!(snap_over_desc.expect("over-max desc").truncated);
+
+    // 7. Unreadable/private entry in a >MAX_MESSAGES_READ room STILL fails closed (truncated == true).
+    let mut msgs_with_bad: Vec<Value> = vec![Value::Map(vec![(
+        Value::Text("malformed_entry".into()),
+        Value::Integer(1.into()),
+    )])];
+    for i in 0..(cap + 5) {
+        msgs_with_bad.push(pub_msg(
+            i as i64,
+            format!("sb-{i}").as_bytes(),
+            &format!("ok-{i}"),
+        ));
+    }
+    let (_, snap_bad_over) =
+        inspect_for_crawler_with_submission(&vk, &make_state(&auth_cfg, msgs_with_bad), false);
+    let snap_bad_over = snap_bad_over.expect("bad entry over cap");
+    assert!(
+        snap_bad_over.truncated,
+        "unreadable entry in recent_messages must still fail closed even when >MAX_MESSAGES_READ"
+    );
+
+    // 8. Budget accounting uses the post-redaction length (`clean.len() + 3`):
+    //    when `[REDACTED]` expands a short `invitation=x` secret, the expanded
+    //    length is charged against MAX_SNAPSHOT_MSG_BYTES.
+    //    "invitation=x" (12 bytes) redacts to "invitation=[REDACTED]" (21 bytes, +9 bytes).
+    let newest_raw = "invitation=x";
+    let newest_redacted = "invitation=[REDACTED]";
+    let newest_cost = newest_redacted.len() + 3;
+    let older_exact_len = MAX_SNAPSHOT_MSG_BYTES - newest_cost - 3;
+    // Older message is split into two halves if needed so each stays <= MAX_MSG_BYTES.
+    let half_a = older_exact_len / 2;
+    let half_b = older_exact_len - half_a - 3;
+    assert!(half_a <= MAX_MSG_BYTES && half_b <= MAX_MSG_BYTES);
+    let (_, snap_redact_fit) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state(
+            &auth_cfg,
+            vec![
+                pub_msg(1, b"rf1", &"a".repeat(half_a)),
+                pub_msg(2, b"rf2", &"b".repeat(half_b)),
+                pub_msg(3, b"rf3", newest_raw),
+            ],
+        ),
+        false,
+    );
+    let snap_redact_fit = snap_redact_fit.expect("redacted exact fit");
+    assert!(!snap_redact_fit.truncated);
+    assert_eq!(snap_redact_fit.messages.len(), 3);
+    assert_eq!(snap_redact_fit.messages[2], newest_redacted);
+
+    // Adding 1 byte to the oldest message exceeds MAX_SNAPSHOT_MSG_BYTES only
+    // because `newest_raw` expanded under redaction (raw total is 8 bytes under
+    // the cap), so the oldest message is excluded.
+    let (_, snap_redact_over) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state(
+            &auth_cfg,
+            vec![
+                pub_msg(1, b"ro1", &"a".repeat(half_a + 1)),
+                pub_msg(2, b"ro2", &"b".repeat(half_b)),
+                pub_msg(3, b"ro3", newest_raw),
+            ],
+        ),
+        false,
+    );
+    let snap_redact_over = snap_redact_over.expect("redacted 1 byte over");
+    assert!(!snap_redact_over.truncated);
+    assert_eq!(snap_redact_over.messages.len(), 2);
+    assert_eq!(snap_redact_over.messages[1], newest_redacted);
 }

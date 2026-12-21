@@ -61,8 +61,9 @@ with a plaintext name, and that either a curator has submitted
 a launch flag in river#1131, so rooms that have not published that field yet
 remain unlisted unless curator-submitted). When `atlas-crawler` discovers a room
 link (`?room=<owner-key>` or `app:river/<owner-key>`), it checks the room with
-`atlasctl room-inspect`, safety-rates the room's public name, description, and up
-to 1,000 recent public messages (`invitation=` secrets redacted) at add time
+`atlasctl room-inspect`, safety-rates the room's public name, description, and
+the newest recent-message window (up to `MAX_MESSAGES_READ` / 32 KiB of message
+lines, with `invitation=` secrets redacted) at add time
 with the LLM, and publishes eligible general-audience rooms via
 `atlasctl room-add --require-listed --landing general` with an empty `snippet`
 (leaving the owner's description in room state and longitudinal summaries to
@@ -120,21 +121,38 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
   `atlasctl room-refresh` on that cadence and monitor every currently indexed
   `[Room]` entry (both curator-submitted and opt-in) via
   `atlasctl room-inspect --include-indexed`:
-  - Inspection uses a two-pass River edit/delete projection matching River's
-    1,000-message / 1,000-byte inspection window (`MAX_MESSAGES_READ`).
-    Snapshots with more than 1,000 visible messages or oversized bodies are
-    marked `truncated`: Phase 2 refuses to auto-index truncated snapshots and
-    the monitor flags them for curator review rather than vouching links or
-    auto-reclassifying. Each `LLM_TEXT_CHARS` chunk is still charged against
-    `--max`, `--daily-max`, and `--monthly-max`.
-  - Quiet, non-truncated rooms whose full-snapshot BLAKE3 fingerprint is
+  - Inspection uses a two-pass River edit/delete projection and retains the
+    contiguous newest visible messages up to `MAX_MESSAGES_READ` (1,000
+    messages) and `MAX_SNAPSHOT_MSG_BYTES` (32 KiB of formatted message lines,
+    defensively keeping at least one newest message) without setting `truncated`
+    when older history falls outside that window. By design (superseding the
+    earlier fail-closed history cap so active rooms stay indexable with bounded
+    token spend), safety rating, link discovery, and fingerprinting cover only
+    this newest window: older visible messages outside the window (including
+    later edits to them) are not safety-rated or fingerprinted. In rooms
+    configured with large `max_message_size` (for example 8,000 bytes), the
+    32 KiB window can hold as few as ~4 messages, so content displaced from the
+    window is no longer rated and a delisted room can re-qualify after its
+    refusal cooldown once unsafe messages age out. `truncated` is reserved for
+    unreadable, malformed, or private entries anywhere in `recent_messages`
+    (which still fail closed), owner descriptions exceeding `MAX_DESC_BYTES`
+    (4 KiB), or kept messages exceeding `MAX_MSG_BYTES` (16 KiB, which clears
+    once newer messages push the oversized message out of the window): Phase 2
+    refuses to auto-index truncated snapshots and the monitor flags them for
+    curator review rather than vouching links or auto-reclassifying. Each
+    `LLM_TEXT_CHARS` chunk is still charged against `--max`, `--daily-max`, and
+    `--monthly-max`.
+  - Quiet, non-truncated rooms whose windowed-snapshot BLAKE3 fingerprint is
     unchanged spend zero LLM tokens.
   - Rooms with new messages (or an opt-in room whose `class` was cleared after a
-    rename) are safety-checked across the full snapshot (including long headers)
-    in chunks with per-chunk budget reservation/settlement and saved chunk
-    progress, using a dedicated per-pass `--room-monitor-max` budget (sharing
-    `--daily-max` and `--monthly-max`) and fair least-recently-attempted
-    rotation.
+    rename) are safety-checked across the full windowed snapshot (including long
+    headers) in chunks with per-chunk budget reservation/settlement and
+    fingerprint-keyed saved chunk progress (resuming across passes while a room
+    is unchanged; active rooms whose snapshot changes restart at chunk 0 and fit
+    within a single default pass per room when budget remains), using a
+    dedicated per-pass `--room-monitor-max` budget (default 20, shared across
+    rooms checked in that pass, and sharing `--daily-max` and `--monthly-max`)
+    and fair least-recently-attempted rotation.
   - Rooms failing the general-audience safety gate are delisted (with
     subject/version precondition checks and live-index tombstone verification)
     and placed under a timed refusal cooldown (default 30 days, stored in
