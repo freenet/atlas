@@ -205,23 +205,30 @@ pub struct CrawlerRoomSnapshot {
 }
 
 /// Maximum byte length of a room's sanitized owner description before the
-/// snapshot is marked `truncated`. Sized well above River's default
-/// `max_room_description` (500 bytes) for owner-configured descriptions.
+/// snapshot is marked `truncated`. Sized above River's default
+/// `max_room_description` (500 bytes) for rooms with longer owner descriptions.
 pub const MAX_DESC_BYTES: usize = 4_096;
 
 /// Maximum byte length of an individual kept message before it is trimmed and
-/// the snapshot is marked `truncated`. Sized well above River's default
-/// `max_message_size` (1,000 bytes) for rooms configured with longer messages.
+/// the snapshot is marked `truncated`. Sized above River's default
+/// `max_message_size` (1,000 bytes) so rooms configured with larger messages
+/// (such as Off Topic with `max_message_size: 8000`) do not falsely truncate.
 pub const MAX_MSG_BYTES: usize = 16_384;
 
-/// Maximum formatted byte budget (`clean.len() + 3` per `"- {m}\n"` line) for
-/// the contiguous newest-message suffix included in a [`CrawlerRoomSnapshot`].
+/// Maximum formatted message-line byte budget (`clean.len() + 3` per
+/// `"- {m}\n"` line, excluding header/description lines) for the contiguous
+/// newest-message suffix included in a [`CrawlerRoomSnapshot`].
 ///
-/// Bounding the recent-message window to ~32 KB keeps LLM safety checks on
-/// active rooms to roughly 6 `LLM_TEXT_CHARS` chunks while always keeping at
-/// least one newest visible message. Older messages outside this window are
-/// omitted without setting `truncated`.
+/// Bounding the recent-message window to 32 KiB keeps LLM safety checks on
+/// active rooms to roughly 6 to 7 `LLM_TEXT_CHARS` chunks (including the room
+/// header and up to 4 KiB owner description). The window loop defensively keeps
+/// at least one newest visible message in case redaction expands a single
+/// message or constants are tuned later. Older messages outside this window
+/// (including later edits to them) are intentionally omitted without setting
+/// `truncated`.
 pub const MAX_SNAPSHOT_MSG_BYTES: usize = 32_768;
+
+const _: () = assert!(MAX_MSG_BYTES + 3 <= MAX_SNAPSHOT_MSG_BYTES);
 
 /// Evaluate a room for crawler inspection and, when eligible, extract a
 /// sanitized public [`CrawlerRoomSnapshot`].

@@ -228,13 +228,17 @@ pub(crate) struct PublicMessagesView {
 ///
 /// Older visible messages beyond this cap are dropped without setting
 /// `truncated`: River rooms can hold large histories (for example 1,000+
-/// messages), and Atlas inspects the newest recent-message window (further
-/// bounded by [`crate::eligibility::MAX_SNAPSHOT_MSG_BYTES`]) rather than
-/// rejecting active rooms for having deep history.
+/// messages), and Atlas inspects the newest recent-message window rather than
+/// rejecting active rooms for having deep history. In practice,
+/// [`crate::eligibility::MAX_SNAPSHOT_MSG_BYTES`] (32 KiB) is usually the
+/// tighter bound (1,000 messages fit in 32 KiB only if they average ~29 bytes
+/// or less).
 ///
-/// Note that Pass 1 and Pass 2 still project the room's full `recent_messages`
-/// array so edits and deletes targeting earlier messages are resolved before
-/// trimming to the newest `MAX_MESSAGES_READ` visible entries.
+/// Pass 1 and Pass 2 still project the room's full `recent_messages` array so
+/// edits and deletes targeting earlier messages are resolved before trimming to
+/// the newest `MAX_MESSAGES_READ` visible entries, and any malformed,
+/// unreadable, or private entry anywhere in `recent_messages` still fails
+/// closed by setting `truncated = true`.
 pub const MAX_MESSAGES_READ: usize = 1_000;
 
 /// Extract recent plaintext message bodies from an already-verified public room

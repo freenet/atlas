@@ -3042,9 +3042,11 @@ fn inspect_windows_newest_messages_within_byte_budget_without_false_truncation()
     };
     use ciborium::Value;
 
-    assert_eq!(MAX_DESC_BYTES, 4_096);
-    assert_eq!(MAX_MSG_BYTES, 16_384);
-    assert_eq!(MAX_SNAPSHOT_MSG_BYTES, 32_768);
+    const {
+        assert!(MAX_DESC_BYTES >= 2_500);
+        assert!(MAX_MSG_BYTES >= 8_000);
+        assert!(MAX_SNAPSHOT_MSG_BYTES >= MAX_MSG_BYTES + 3);
+    }
 
     let cbor = |v: &Value| -> Vec<u8> {
         let mut out = Vec::new();
@@ -3282,4 +3284,53 @@ fn inspect_windows_newest_messages_within_byte_budget_without_false_truncation()
         snap_bad_over.truncated,
         "unreadable entry in recent_messages must still fail closed even when >MAX_MESSAGES_READ"
     );
+
+    // 8. Budget accounting uses the post-redaction length (`clean.len() + 3`):
+    //    when `[REDACTED]` expands a short `invitation=x` secret, the expanded
+    //    length is charged against MAX_SNAPSHOT_MSG_BYTES.
+    //    "invitation=x" (12 bytes) redacts to "invitation=[REDACTED]" (21 bytes, +9 bytes).
+    let newest_raw = "invitation=x";
+    let newest_redacted = "invitation=[REDACTED]";
+    let newest_cost = newest_redacted.len() + 3;
+    let older_exact_len = MAX_SNAPSHOT_MSG_BYTES - newest_cost - 3;
+    // Older message is split into two halves if needed so each stays <= MAX_MSG_BYTES.
+    let half_a = older_exact_len / 2;
+    let half_b = older_exact_len - half_a - 3;
+    assert!(half_a <= MAX_MSG_BYTES && half_b <= MAX_MSG_BYTES);
+    let (_, snap_redact_fit) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state(
+            &auth_cfg,
+            vec![
+                pub_msg(1, b"rf1", &"a".repeat(half_a)),
+                pub_msg(2, b"rf2", &"b".repeat(half_b)),
+                pub_msg(3, b"rf3", newest_raw),
+            ],
+        ),
+        false,
+    );
+    let snap_redact_fit = snap_redact_fit.expect("redacted exact fit");
+    assert!(!snap_redact_fit.truncated);
+    assert_eq!(snap_redact_fit.messages.len(), 3);
+    assert_eq!(snap_redact_fit.messages[2], newest_redacted);
+
+    // Adding 1 byte to the oldest message exceeds MAX_SNAPSHOT_MSG_BYTES only
+    // because `newest_raw` expanded under redaction (raw total is 8 bytes under
+    // the cap), so the oldest message is excluded.
+    let (_, snap_redact_over) = inspect_for_crawler_with_submission(
+        &vk,
+        &make_state(
+            &auth_cfg,
+            vec![
+                pub_msg(1, b"ro1", &"a".repeat(half_a + 1)),
+                pub_msg(2, b"ro2", &"b".repeat(half_b)),
+                pub_msg(3, b"ro3", newest_raw),
+            ],
+        ),
+        false,
+    );
+    let snap_redact_over = snap_redact_over.expect("redacted 1 byte over");
+    assert!(!snap_redact_over.truncated);
+    assert_eq!(snap_redact_over.messages.len(), 2);
+    assert_eq!(snap_redact_over.messages[1], newest_redacted);
 }

@@ -3,7 +3,7 @@
 //! Covers two responsibilities for `[Room]` entries in the index:
 //! 1. Periodic `atlasctl room-refresh` + content-safety recheck on every live
 //!    indexed room via `atlasctl room-inspect --include-indexed`: quiet rooms
-//!    with an unchanged full-snapshot BLAKE3 fingerprint skip at zero LLM token
+//!    with an unchanged windowed-snapshot BLAKE3 fingerprint skip at zero LLM token
 //!    cost; rooms with new messages pass through chunked general-audience LLM
 //!    safety checks and are immediately delisted (with a timed refusal cooldown)
 //!    on failure.
@@ -72,9 +72,9 @@ fn room_content_failure_backoff_secs(count: u32) -> u64 {
     }
 }
 
-/// Full-text cryptographic fingerprint of a room's redacted snapshot (room name,
-/// owner description, and every inspected public message, never truncated to
-/// `LLM_TEXT_CHARS`).
+/// Full-text cryptographic fingerprint of a room's redacted windowed snapshot
+/// (room name, owner description, and every message in the inspected
+/// recent-message window, never truncated to `LLM_TEXT_CHARS`).
 pub(crate) fn room_fingerprint(clean_text: &str) -> String {
     blake3::hash(clean_text.as_bytes()).to_hex().to_string()
 }
@@ -1902,7 +1902,7 @@ where
             }
             if !room_safe {
                 // Never vouch links from a room that failed or could not complete
-                // the full-snapshot safety check.
+                // the windowed-snapshot safety check.
                 continue;
             }
             if truncated {
@@ -1961,7 +1961,7 @@ where
             monitor.save();
         }
 
-        // Healthy indexed room (every visible message in the room verified):
+        // Healthy indexed room (recent-message snapshot verified):
         // extract `?room=` and `open#` links in per-member round-robin order
         // under the per-room rolling 24h cap.
         let author_key = format!("room:{owner}");
