@@ -220,12 +220,14 @@ pub const MAX_MSG_BYTES: usize = 16_384;
 /// newest-message suffix included in a [`CrawlerRoomSnapshot`].
 ///
 /// Bounding the recent-message window to 32 KiB keeps LLM safety checks on
-/// active rooms to roughly 6 to 7 `LLM_TEXT_CHARS` chunks (including the room
-/// header and up to 4 KiB owner description). The window loop defensively keeps
-/// at least one newest visible message in case redaction expands a single
-/// message or constants are tuned later. Older messages outside this window
-/// (including later edits to them) are intentionally omitted without setting
-/// `truncated`.
+/// active rooms to typically 6 to 9 `LLM_TEXT_CHARS` chunks (6 to 7 with short
+/// headers, 8 to 9 with a 4 KiB owner description, and at most ~15 chunks even
+/// under adversarial message sizing or redaction expansion), fitting within a
+/// single default `--room-monitor-max` (20) or Phase 2 `--max` (20) pass. The
+/// window loop defensively keeps at least one newest visible message in case
+/// redaction expands a single message or constants are tuned later. Older
+/// messages outside this window (including later edits to them) are
+/// intentionally omitted without setting `truncated`.
 pub const MAX_SNAPSHOT_MSG_BYTES: usize = 32_768;
 
 const _: () = assert!(MAX_MSG_BYTES + 3 <= MAX_SNAPSHOT_MSG_BYTES);
