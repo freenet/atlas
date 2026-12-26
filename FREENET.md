@@ -77,8 +77,8 @@ safe search until the monitor re-verifies and reclassifies it as `feed`). A cura
 not yet `listed == true` stay out of `crawler-seen.txt` initially and retry
 across up to 12 quarantine backoff cycles (about 170 days) before retiring to
 `crawler-seen.txt`; once indexed or retired, a later delist-and-relist requires
-`atlas-crawler --forget` or `atlasctl room-add` (or waiting out the 30-day
-refusal cooldown for monitor-delisted rooms). A refresh also delists any room
+`atlas-crawler --forget` or `atlasctl room-add` (or waiting out the
+refusal cooldown, described below, for monitor-delisted rooms). A refresh also delists any room
 whose owner-signed configuration this reader cannot parse (fail closed), ignores
 a read older than any listing for that owner (equal is not stale), and on an
 unreadable room only marks the entry `unreachable`, and only once it has gone
@@ -153,9 +153,15 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
     dedicated per-pass `--room-monitor-max` budget (default 20, shared across
     rooms checked in that pass, and sharing `--daily-max` and `--monthly-max`)
     and fair least-recently-attempted rotation.
+  - Rooms get their own suitability question (`ROOM_SYSTEM_PROMPT`), because
+    anyone can post in one: a stray troll message that the room does not take up
+    does not count against it, but an explicit name, description or message, or
+    an ongoing unsuitable conversation, does.
   - Rooms failing the general-audience safety gate are delisted (with
     subject/version precondition checks and live-index tombstone verification)
-    and placed under a timed refusal cooldown (default 30 days, stored in
+    and placed under a timed refusal cooldown (default 1 day, after which the
+    room is queued again and judged if its snapshot has changed; an unchanged
+    snapshot stays refused for 30 days without spending tokens; stored in
     `crawler-room-monitor.txt` rather than permanent `crawler-seen.txt`; a
     curator can still override with `atlas-crawler --forget` once room content
     changes, or publish as non-general via `atlasctl room-add --landing

@@ -27,8 +27,20 @@ pub(crate) const DEFAULT_ROOM_DAILY_CAP: usize = 8;
 pub(crate) const DEFAULT_ROOM_MONITOR_MAX: usize = 20;
 
 /// Default refusal cooldown for rooms refused by the safety gate or delisted on
-/// room content recheck (30 days).
-pub(crate) const DEFAULT_ROOM_REFUSAL_COOLDOWN_SECS: u64 = 30 * 86_400;
+/// room content recheck (1 day). Short because anyone can post in a public room,
+/// so what got it refused may not be the room's doing and may soon be gone.
+pub(crate) const DEFAULT_ROOM_REFUSAL_COOLDOWN_SECS: u64 = 86_400;
+
+/// How long a refusal stands while the room's snapshot is unchanged (30 days).
+/// Without it, the short cooldown would put the same text to the model daily,
+/// and one lenient answer would list a quiet unsuitable room for good, because
+/// the monitor does not recheck an unchanged room.
+const UNCHANGED_ROOM_REFUSAL_SECS: u64 = 30 * 86_400;
+
+/// How long a refusal is kept after that (30 days), so that the room is queued
+/// and judged again rather than forgotten. Judging it replaces or removes the
+/// refusal; the limit is for rooms that can no longer be read.
+const LAPSED_ROOM_REFUSAL_TTL_SECS: u64 = 30 * 86_400;
 
 /// Default minimum interval (seconds) between `room-refresh` / re-inspecting an
 /// indexed room in normal/daemon crawl runs (1 hour). Standalone `--room-monitor`
@@ -235,6 +247,23 @@ struct RoomChunkProgress {
     updated_at: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoomRefusal {
+    until: u64,
+    /// Fingerprint of the refused snapshot and when it was refused. `None` for
+    /// lines written before these were recorded.
+    refused: Option<(String, u64)>,
+}
+
+impl RoomRefusal {
+    /// When the refusal of an unchanged snapshot lapses.
+    fn unchanged_until(&self) -> u64 {
+        self.refused
+            .as_ref()
+            .map_or(0, |(_, at)| at.saturating_add(UNCHANGED_ROOM_REFUSAL_SECS))
+    }
+}
+
 /// Persistent local state for ongoing indexed-room monitoring:
 /// - `refresh\t<unix>`: last successful `atlasctl room-refresh` timestamp
 /// - `room\t<locator>\t<checked_at>\t<blake3_hex>`: last safety-checked full
@@ -252,8 +281,10 @@ struct RoomChunkProgress {
 ///   prevents duplicate decision log lines)
 /// - `fail\t<locator>\t<blake3_hex>\t<count>\t<last_failed_at>`: consecutive
 ///   content-dependent safety-check failures on the same fingerprint
-/// - `refusal\t<locator>\t<until_unix>`: refusal/delisting cooldown preventing
-///   re-discovery and re-indexing of a refused or NSFW-delisted room
+/// - `refusal\t<locator>\t<until_unix>[\t<blake3_hex>\t<refused_at>]`:
+///   refusal/delisting cooldown preventing re-discovery and re-indexing of a
+///   refused or NSFW-delisted room, and the snapshot that was refused, which
+///   stays refused for `UNCHANGED_ROOM_REFUSAL_SECS`
 /// - `cap\t<owner>\t<ts1,ts2,...>`: rolling 24h timestamps of genuinely new
 ///   discovery candidates accepted from each healthy indexed source room
 #[derive(Default)]
@@ -266,7 +297,7 @@ pub(crate) struct RoomMonitorState {
     flagged: HashMap<String, String>,
     flagged_not_general: HashMap<String, u64>,
     failures: HashMap<String, RoomContentFailure>,
-    refusals: HashMap<String, u64>,
+    refusals: HashMap<String, RoomRefusal>,
     daily_caps: HashMap<String, Vec<u64>>,
     staged_caps: HashMap<String, Vec<u64>>,
     dirty: bool,
@@ -422,8 +453,16 @@ impl RoomMonitorState {
                         st.dirty = true;
                     }
                 }
-                ["refusal", loc, until_s] => {
-                    let Ok(until) = until_s.parse::<u64>() else {
+                ["refusal", loc, until_s, rest @ ..] => {
+                    let refused = match rest {
+                        [] => Some(None),
+                        [fp_s, at_s] if is_blake3_hex(fp_s) => at_s
+                            .parse::<u64>()
+                            .ok()
+                            .map(|at| Some(((*fp_s).to_string(), at))),
+                        _ => None,
+                    };
+                    let (Ok(until), Some(refused)) = (until_s.parse::<u64>(), refused) else {
                         eprintln!(
                             "warn: {}:{} malformed refusal line",
                             path.display(),
@@ -432,11 +471,12 @@ impl RoomMonitorState {
                         st.dirty = true;
                         continue;
                     };
-                    if until > now {
-                        st.refusals
-                            .entry((*loc).to_string())
-                            .and_modify(|cur| *cur = (*cur).max(until))
-                            .or_insert(until);
+                    let refusal = RoomRefusal { until, refused };
+                    let keep_until = refusal
+                        .unchanged_until()
+                        .saturating_add(LAPSED_ROOM_REFUSAL_TTL_SECS);
+                    if until.max(keep_until) > now {
+                        st.refusals.insert((*loc).to_string(), refusal);
                     } else {
                         st.dirty = true;
                     }
@@ -511,8 +551,12 @@ impl RoomMonitorState {
                 f.fingerprint, f.count, f.last_failed_at
             ));
         }
-        for (loc, until) in &self.refusals {
-            lines.push(format!("refusal\t{loc}\t{until}\n"));
+        for (loc, r) in &self.refusals {
+            let until = r.until;
+            lines.push(match &r.refused {
+                Some((fp, at)) => format!("refusal\t{loc}\t{until}\t{fp}\t{at}\n"),
+                None => format!("refusal\t{loc}\t{until}\n"),
+            });
         }
         for (owner, ts) in &self.daily_caps {
             if ts.is_empty() {
@@ -751,27 +795,73 @@ impl RoomMonitorState {
         }
     }
 
-    pub(crate) fn record_refusal(&mut self, locator: &str, until: u64) {
-        let entry = self.refusals.entry(locator.to_string()).or_insert(0);
-        if until > *entry {
-            *entry = until;
-            self.dirty = true;
-        }
-        if self.progress.remove(locator).is_some() {
-            self.dirty = true;
-        }
+    /// Refuse `locator`, whose snapshot fingerprint is `fp`, for `cooldown_secs`.
+    pub(crate) fn record_refusal(&mut self, locator: &str, fp: &str, now: u64, cooldown_secs: u64) {
+        self.refusals.insert(
+            locator.to_string(),
+            RoomRefusal {
+                until: now.saturating_add(cooldown_secs),
+                refused: Some((fp.to_string(), now)),
+            },
+        );
+        self.progress.remove(locator);
+        self.dirty = true;
     }
 
     pub(crate) fn is_refused(&self, locator: &str, now: u64) -> bool {
-        self.refusals.get(locator).is_some_and(|&until| until > now)
+        self.refusals.get(locator).is_some_and(|r| r.until > now)
+    }
+
+    /// If the snapshot `fp` is the one last refused, and recently enough for that
+    /// to stand, start another cooldown and return true.
+    fn renew_unchanged_refusal(
+        &mut self,
+        locator: &str,
+        fp: &str,
+        now: u64,
+        cooldown_secs: u64,
+    ) -> bool {
+        let Some(r) = self.refusals.get_mut(locator) else {
+            return false;
+        };
+        let lapses = r.unchanged_until();
+        if lapses <= now || r.refused.as_ref().is_none_or(|(old, _)| old != fp) {
+            return false;
+        }
+        r.until = now.saturating_add(cooldown_secs).min(lapses);
+        self.dirty = true;
+        true
     }
 
     pub(crate) fn active_refusals(&self, now: u64) -> Vec<String> {
         self.refusals
             .iter()
-            .filter(|(_, &until)| until > now)
+            .filter(|(_, r)| r.until > now)
             .map(|(loc, _)| loc.clone())
             .collect()
+    }
+
+    /// Queue the refused rooms whose cooldown has ended, so that they are judged
+    /// again even if the link that led to them is gone. `suppressed` holds what is
+    /// already decided or held elsewhere. Returns how many were queued.
+    pub(crate) fn requeue_lapsed_refusals(
+        &self,
+        suppressed: &HashSet<String>,
+        pending: &mut Pending,
+        now: u64,
+    ) -> usize {
+        self.refusals
+            .iter()
+            .filter(|(loc, r)| r.until <= now && !suppressed.contains(*loc))
+            .filter_map(|(loc, _)| normalize_href(loc))
+            .filter(|(loc, kind)| pending.add(loc, kind, REFUSED_ROOM_AUTHOR))
+            .count()
+    }
+
+    /// Every refusal on record, including those past their cooldown that still
+    /// stand while the room is unchanged. `--forget` must clear both.
+    pub(crate) fn remembered_refusals(&self) -> Vec<String> {
+        self.refusals.keys().cloned().collect()
     }
 
     pub(crate) fn forget_refusal(&mut self, locator: &str) -> bool {
@@ -1028,7 +1118,15 @@ pub(crate) fn index_room_locator(
         },
         |loc, chunk, chunk_usage| {
             let api_key = key.ok_or_else(|| anyhow!("OPENAI_API_KEY not set"))?;
-            describe_llm(client, api_key, model, loc, chunk, chunk_usage)
+            describe_llm(
+                client,
+                api_key,
+                model,
+                loc,
+                chunk,
+                chunk_usage,
+                ROOM_SYSTEM_PROMPT,
+            )
         },
         |o, loc, d, cv| add_room_entry(cli, o, loc, d, cv),
     )
@@ -1122,6 +1220,15 @@ where
     }
     let clean_text = redact_secrets(&text);
     let current_fp = room_fingerprint(&clean_text);
+    if let Some(rm) = room_monitor.as_deref_mut() {
+        if rm.renew_unchanged_refusal(canon_loc, &current_fp, now, refusal_cooldown_secs) {
+            eprintln!("  room {canon_loc} is unchanged since it was refused; skipping");
+            if !rm.save() {
+                bail!("room monitor state unwritable; leaving {canon_loc} queued");
+            }
+            return Ok(Verdict::CooldownRefused);
+        }
+    }
     let chunks = room_safety_chunks(&clean_text, LLM_TEXT_CHARS);
     if chunks.is_empty() {
         bail!("empty room safety chunks for {canon_loc}");
@@ -1161,7 +1268,7 @@ where
                 );
             }
             if let Some(rm) = room_monitor.as_deref_mut() {
-                rm.record_refusal(canon_loc, now.saturating_add(refusal_cooldown_secs));
+                rm.record_refusal(canon_loc, &current_fp, now, refusal_cooldown_secs);
                 if !rm.save() {
                     bail!(
                         "room monitor state unwritable; leaving {canon_loc} queued rather \
@@ -1185,6 +1292,7 @@ where
     add_room(owner, canon_loc, &desc, expected_config_version)?;
     if let Some(rm) = room_monitor {
         rm.record_checked(canon_loc, current_fp, now);
+        rm.forget_refusal(canon_loc);
         rm.save();
     }
     let _ = log.record(canon_loc, Outcome::Indexed, "volatility=feed", now);
@@ -1420,7 +1528,7 @@ pub(crate) fn monitor_indexed_rooms(
         |owner| inspect_room_via_atlasctl_with_options(cli, owner, true),
         |loc, text, usage| {
             let key = api_key.ok_or_else(|| anyhow!("OPENAI_API_KEY not set"))?;
-            describe_llm(client, key, model, loc, text, usage)
+            describe_llm(client, key, model, loc, text, usage, ROOM_SYSTEM_PROMPT)
         },
         |subject, version, expect_other_live| {
             atlasctl_remove_and_verify(cli, subject, version, expect_other_live)
@@ -1565,7 +1673,7 @@ where
                         e.locator, e.subject_id
                     );
                 }
-                monitor.record_refusal(&e.locator, now.saturating_add(cfg.cooldown_secs));
+                monitor.record_refusal(&e.locator, current_fp, now, cfg.cooldown_secs);
                 monitor.remove_room(&e.locator);
                 let cooldown_saved = monitor.save();
                 if cooldown_saved {
@@ -1983,6 +2091,7 @@ where
             }
             monitor.clear_content_failure(&e.locator);
             monitor.record_checked(&e.locator, current_fp, now);
+            monitor.forget_refusal(&e.locator);
             monitor.save();
         }
 
@@ -2140,6 +2249,7 @@ pub(crate) fn run_standalone_room_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::ROOM_PROMPT_MARK;
 
     fn test_registry() -> AppRegistryView {
         let cid = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv".to_string();
@@ -2217,6 +2327,9 @@ mod tests {
         let mut decisions = DecisionLog::open(&decisions_path);
         let mut monitor = RoomMonitorState::load(&monitor_path, 10_000).unwrap();
 
+        // Refused once, then listed again by a curator: passing clears the refusal.
+        monitor.record_refusal(&room_loc, &room_fingerprint("old"), 5_000, 1);
+
         // Pass 1: initial safety check runs the LLM (1 call) and records the fingerprint.
         let mut ledger = SpendLedger::load(&dir.path().join("spend.txt"), 10_000);
         let mut budget = Budget::new(&mut ledger, 10, 100, 10, 5_000_000, &prices);
@@ -2261,6 +2374,7 @@ mod tests {
         assert_eq!(llm_calls, 1);
         assert_eq!(s1.checked_llm, 1);
         assert_eq!(s1.delisted, 0);
+        assert!(monitor.remembered_refusals().is_empty());
 
         // Pass 2: unchanged content (quiet room) skips the LLM at zero token cost.
         let mut ledger2 = SpendLedger::load(&dir.path().join("spend2.txt"), 10_100);
@@ -2348,6 +2462,10 @@ mod tests {
         assert_eq!(removed, vec![("sub_room_1".to_string(), 3)]);
         assert_eq!(s3.delisted, 1);
         assert!(monitor.is_refused(&room_loc, 10_201));
+        assert!(
+            monitor.renew_unchanged_refusal(&room_loc, &room_fingerprint(nsfw_text), 200_000, 1),
+            "the delisted snapshot itself must stay refused after the cooldown"
+        );
         assert!(suppressed.contains(&room_loc));
         assert_eq!(cleared_seen, vec![room_loc.clone()]);
         assert!(!seen.contains(&room_loc));
@@ -2380,7 +2498,12 @@ mod tests {
         };
 
         let mut monitor = RoomMonitorState::load(&monitor_path, 20_000).unwrap();
-        monitor.record_refusal(&format!("app:river/{refused_owner}"), 20_000 + 86_400);
+        monitor.record_refusal(
+            &format!("app:river/{refused_owner}"),
+            &room_fingerprint("x"),
+            20_000,
+            86_400,
+        );
         monitor.save();
 
         let mut suppressed = HashSet::new();
@@ -2923,40 +3046,294 @@ JSON
 
     #[test]
     fn forget_clears_room_refusal_cooldown_even_when_not_in_seen() {
-        let dir = tempfile::tempdir().unwrap();
-        let seen = dir.path().join("seen.txt");
-        let pending = dir.path().join("pending.txt");
-        let quarantine = dir.path().join("quarantine.txt");
-        let decisions = dir.path().join("decisions.txt");
-        let room_monitor = dir.path().join("room-monitor.txt");
+        // In its cooldown, and past it but still refused while unchanged.
+        for age in [0, 2 * 86_400] {
+            let dir = tempfile::tempdir().unwrap();
+            let seen = dir.path().join("seen.txt");
+            let pending = dir.path().join("pending.txt");
+            let quarantine = dir.path().join("quarantine.txt");
+            let decisions = dir.path().join("decisions.txt");
+            let room_monitor = dir.path().join("room-monitor.txt");
 
-        let owner = "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK";
-        let loc = format!("app:river/{owner}");
-        let mut rm = RoomMonitorState::load(&room_monitor, 1_000).unwrap();
-        rm.record_refusal(&loc, now_secs().saturating_add(86_400));
-        assert!(rm.save());
+            let owner = "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK";
+            let loc = format!("app:river/{owner}");
+            let mut rm = RoomMonitorState::load(&room_monitor, 1_000).unwrap();
+            rm.record_refusal(&loc, &room_fingerprint("x"), now_secs() - age, 86_400);
+            assert!(rm.save());
 
-        forget_locators(
-            &AppRegistryView::default(),
-            &HashSet::new(),
-            std::slice::from_ref(&loc),
-            &ForgetPaths {
-                seen: &seen,
-                pending: &pending,
-                quarantine: &quarantine,
-                decisions: &decisions,
-                room_monitor: Some(&room_monitor),
+            forget_locators(
+                &AppRegistryView::default(),
+                &HashSet::new(),
+                std::slice::from_ref(&loc),
+                &ForgetPaths {
+                    seen: &seen,
+                    pending: &pending,
+                    quarantine: &quarantine,
+                    decisions: &decisions,
+                    room_monitor: Some(&room_monitor),
+                },
+            )
+            .unwrap();
+
+            let reloaded = RoomMonitorState::load(&room_monitor, now_secs()).unwrap();
+            assert!(
+                reloaded.remembered_refusals().is_empty(),
+                "--forget must clear active room refusal cooldown"
+            );
+            let q = Pending::load(&pending);
+            assert!(q.contains(&loc), "--forget must queue the forgotten room");
+        }
+    }
+
+    /// Index `owner` with the default cooldown from a snapshot of `text` that the
+    /// model finds suitable or not. Returns the verdict and the model call count.
+    fn index_snapshot(
+        dir: &Path,
+        now: u64,
+        owner: &str,
+        text: &str,
+        suitable: bool,
+    ) -> (Verdict, usize) {
+        // Reloaded every time, so what is tested is what reaches the disk.
+        let mut rm = RoomMonitorState::load(&dir.join("monitor.txt"), now).unwrap();
+        let mut calls = 0usize;
+        let verdict = index_room_locator_with(
+            DEFAULT_ROOM_REFUSAL_COOLDOWN_SECS,
+            Some("test-key"),
+            &format!("app:river/{owner}"),
+            owner,
+            &mut None,
+            &mut DecisionLog::open(&dir.join("decisions.txt")),
+            Some(&mut rm),
+            now,
+            |_| {
+                Ok(RoomInspectJson::Eligible {
+                    name: "Off Topic".into(),
+                    configuration_version: Some(1),
+                    text: text.to_string(),
+                    messages: vec![],
+                    message_authors: vec![],
+                    subject_id: None,
+                    index_version: None,
+                    truncated: false,
+                })
             },
+            |_| Ok(()),
+            |_, _, _| {
+                calls += 1;
+                Ok(described_with(
+                    if suitable { "general" } else { "adult" },
+                    false,
+                ))
+            },
+            |_, _, _, _| Ok(()),
         )
         .unwrap();
+        (verdict, calls)
+    }
 
-        let reloaded = RoomMonitorState::load(&room_monitor, now_secs()).unwrap();
+    /// One troll message must not keep a room out of the index for a month.
+    #[test]
+    fn a_refused_room_is_judged_again_after_a_day_once_its_messages_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK";
+        let t0 = 1_000_000u64;
+        let (before, after) = ("room\n- troll", "room\n- hello\n- troll");
+
+        let (v, calls) = index_snapshot(dir.path(), t0, owner, before, false);
+        assert!(matches!(v, Verdict::CooldownRefused));
+        assert_eq!(calls, 1);
+
+        // Within the cooldown even a changed room is left alone.
+        let (v, calls) = index_snapshot(dir.path(), t0 + 3_600, owner, after, true);
+        assert!(matches!(v, Verdict::CooldownRefused));
+        assert_eq!(calls, 0);
+
+        let (v, calls) = index_snapshot(dir.path(), t0 + 86_401, owner, after, true);
+        assert!(matches!(v, Verdict::Indexed));
+        assert_eq!(calls, 1);
+        let rm = RoomMonitorState::load(&dir.path().join("monitor.txt"), t0 + 86_402).unwrap();
         assert!(
-            !reloaded.is_refused(&loc, now_secs()),
-            "--forget must clear active room refusal cooldown"
+            rm.remembered_refusals().is_empty(),
+            "an indexed room must not keep its old refusal"
         );
-        let q = Pending::load(&pending);
-        assert!(q.contains(&loc), "--forget must queue the forgotten room");
+    }
+
+    /// The short cooldown must not give the same unsuitable text a fresh chance
+    /// at a lenient answer every day.
+    #[test]
+    fn an_unchanged_refused_room_stays_refused_for_30_days_without_billing() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK";
+        let loc = format!("app:river/{owner}");
+        let (t0, day) = (1_000_000u64, 86_400u64);
+        index_snapshot(dir.path(), t0, owner, "bad room", false);
+
+        for age in [day + 1, 10 * day, 30 * day - 1] {
+            let now = t0 + age;
+            let (v, calls) = index_snapshot(dir.path(), now, owner, "bad room", true);
+            assert!(matches!(v, Verdict::CooldownRefused), "after {age}s");
+            assert_eq!(calls, 0, "after {age}s");
+            let rm = RoomMonitorState::load(&dir.path().join("monitor.txt"), now).unwrap();
+            assert!(
+                rm.is_refused(&loc, now),
+                "the skip must start another cooldown, or the room is inspected every run"
+            );
+        }
+        let log = fs::read_to_string(dir.path().join("decisions.txt")).unwrap();
+        assert_eq!(
+            log.lines().filter(|l| l.contains(&loc)).count(),
+            1,
+            "a skip is not a new decision: {log}"
+        );
+
+        // Then it is queued and judged afresh, unless something else holds it.
+        let lapsed = t0 + 30 * day;
+        let rm = RoomMonitorState::load(&dir.path().join("monitor.txt"), lapsed).unwrap();
+        let mut pending = Pending::load(&dir.path().join("pending.txt"));
+        let held = HashSet::from([loc.clone()]);
+        assert_eq!(rm.requeue_lapsed_refusals(&held, &mut pending, lapsed), 0);
+        let none = HashSet::new();
+        assert_eq!(
+            rm.requeue_lapsed_refusals(&none, &mut pending, lapsed - 1),
+            0
+        );
+        assert_eq!(rm.requeue_lapsed_refusals(&none, &mut pending, lapsed), 1);
+        assert!(pending.contains(&loc));
+        let (v, calls) = index_snapshot(dir.path(), lapsed, owner, "bad room", true);
+        assert!(matches!(v, Verdict::Indexed), "the refusal must lapse");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn refusal_lines_load_in_both_shapes_and_malformed_ones_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rm.txt");
+        let fp = room_fingerprint("x");
+        let now = 100 * 86_400u64;
+        let (later, recent) = (now + 5, now - 2 * 86_400);
+        let stale = now - UNCHANGED_ROOM_REFUSAL_SECS - LAPSED_ROOM_REFUSAL_TTL_SECS;
+        fs::write(
+            &path,
+            format!(
+                "refusal\told\t{later}\n\
+                 refusal\tremembered\t{recent}\t{fp}\t{recent}\n\
+                 refusal\tstale\t{recent}\t{fp}\t{stale}\n\
+                 refusal\tbadfp\t{later}\tnothex\t{recent}\n\
+                 refusal\tbadtime\t{later}\t{fp}\tx\n\
+                 refusal\tshort\t{later}\t{fp}\n"
+            ),
+        )
+        .unwrap();
+        let mut st = RoomMonitorState::load(&path, now).unwrap();
+        for _ in 0..2 {
+            let mut kept = st.remembered_refusals();
+            kept.sort();
+            assert_eq!(kept, ["old", "remembered"]);
+            assert_eq!(st.active_refusals(now), ["old"]);
+            assert!(st.save());
+            st = RoomMonitorState::load(&path, now).unwrap();
+        }
+        assert!(!st.renew_unchanged_refusal("old", &fp, now, 10));
+        assert!(!st.renew_unchanged_refusal("remembered", &room_fingerprint("y"), now, 10));
+        assert!(st.renew_unchanged_refusal("remembered", &fp, now, 10));
+        assert!(st.is_refused("remembered", now + 9));
+    }
+
+    /// The recheck of an indexed room must ask the room question too, or a troll
+    /// message delists a room that would be admitted. (Admission is covered by
+    /// the end-to-end room test in `main.rs`.)
+    #[cfg(unix)]
+    #[test]
+    fn the_recheck_of_an_indexed_room_sends_the_room_prompt() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let fake = at("fake-atlasctl");
+        fs::write(
+            &fake,
+            "#!/bin/sh\ncase \"$*\" in *room-inspect*) echo '{\"status\":\"eligible\",\
+             \"name\":\"R\",\"text\":\"River public chat room\"}'; exit 0;; esac\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // Polled, so that a recheck that never calls the model fails the test
+            // rather than hanging it.
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("the model was never called: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            // The prompt's last words, so the whole system message has arrived.
+            while !String::from_utf8_lossy(&raw).contains("END UNTRUSTED PAGE TEXT") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 500 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        struct ResetUrl;
+        impl Drop for ResetUrl {
+            fn drop(&mut self) {
+                TEST_OPENAI_URL.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetUrl;
+        TEST_OPENAI_URL.with(|c| *c.borrow_mut() = Some(url));
+
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--sources",
+            "unused",
+            "--atlasctl",
+            fake.to_str().unwrap(),
+        ]);
+        let owner = "9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK";
+        let prices = test_prices();
+        let now = 10_000;
+        let mut ledger = SpendLedger::load(&at("spend.txt"), now);
+        let mut budget = Budget::new(&mut ledger, 10, 100, 10, 5_000_000, &prices);
+        let (mut quarantine, _, _) = Quarantine::load(&at("q.txt"), now, &HashSet::new());
+        monitor_indexed_rooms(
+            &cli,
+            &[test_live_room(owner, "sub", 1)],
+            &test_registry(),
+            &http_client().unwrap(),
+            Some("k"),
+            "m",
+            now,
+            &at("seen.txt"),
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            &mut Pending::load(&at("p.txt")),
+            &mut quarantine,
+            &mut DecisionLog::open(&at("d.txt")),
+            &mut RoomMonitorState::load(&at("rm.txt"), now).unwrap(),
+            &mut budget,
+            &prices,
+        );
+        let sent = server.join().unwrap();
+        assert!(sent.contains(ROOM_PROMPT_MARK), "{sent}");
     }
 
     #[test]
