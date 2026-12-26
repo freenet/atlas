@@ -160,8 +160,8 @@ unreadable room only marks the entry `unreachable`, and only once it has gone
   - Rooms failing the general-audience safety gate are delisted (with
     subject/version precondition checks and live-index tombstone verification)
     and placed under a timed refusal cooldown (default 1 day, after which the
-    room is judged again if its snapshot has changed; an unchanged snapshot
-    stays refused for 30 days without spending tokens; stored in
+    room is queued again and judged if its snapshot has changed; an unchanged
+    snapshot stays refused for 30 days without spending tokens; stored in
     `crawler-room-monitor.txt` rather than permanent `crawler-seen.txt`; a
     curator can still override with `atlas-crawler --forget` once room content
     changes, or publish as non-general via `atlasctl room-add --landing

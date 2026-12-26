@@ -833,6 +833,23 @@ impl RoomMonitorState {
             .collect()
     }
 
+    /// Queue the refused rooms whose cooldown has ended, so that they are judged
+    /// again even if the link that led to them is gone. `suppressed` holds what is
+    /// already decided or held elsewhere. Returns how many were queued.
+    pub(crate) fn requeue_lapsed_refusals(
+        &self,
+        suppressed: &HashSet<String>,
+        pending: &mut Pending,
+        now: u64,
+    ) -> usize {
+        self.refusals
+            .iter()
+            .filter(|(loc, r)| r.until <= now && !suppressed.contains(*loc))
+            .filter_map(|(loc, _)| normalize_href(loc))
+            .filter(|(loc, kind)| pending.add(loc, kind, REFUSED_ROOM_AUTHOR))
+            .count()
+    }
+
     /// Every refusal on record, including those past their cooldown that still
     /// stand while the room is unchanged. `--forget` must clear both.
     pub(crate) fn remembered_refusals(&self) -> Vec<String> {
@@ -2066,6 +2083,7 @@ where
             }
             monitor.clear_content_failure(&e.locator);
             monitor.record_checked(&e.locator, current_fp, now);
+            monitor.forget_refusal(&e.locator);
             monitor.save();
         }
 
@@ -2432,6 +2450,10 @@ mod tests {
         assert_eq!(removed, vec![("sub_room_1".to_string(), 3)]);
         assert_eq!(s3.delisted, 1);
         assert!(monitor.is_refused(&room_loc, 10_201));
+        assert!(
+            monitor.renew_unchanged_refusal(&room_loc, &room_fingerprint(nsfw_text), 200_000, 1),
+            "the delisted snapshot itself must stay refused after the cooldown"
+        );
         assert!(suppressed.contains(&room_loc));
         assert_eq!(cleared_seen, vec![room_loc.clone()]);
         assert!(!seen.contains(&room_loc));
@@ -2464,7 +2486,12 @@ mod tests {
         };
 
         let mut monitor = RoomMonitorState::load(&monitor_path, 20_000).unwrap();
-        monitor.record_refusal(&format!("app:river/{refused_owner}"), "fp", 20_000, 86_400);
+        monitor.record_refusal(
+            &format!("app:river/{refused_owner}"),
+            &room_fingerprint("x"),
+            20_000,
+            86_400,
+        );
         monitor.save();
 
         let mut suppressed = HashSet::new();
@@ -3210,7 +3237,20 @@ JSON
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            // Polled, so that a recheck that never calls the model fails the test
+            // rather than hanging it.
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("the model was never called: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();

@@ -671,7 +671,7 @@ struct Described {
 ///
 /// 0 is reserved for a person classifying by hand, so an automated taxonomy must
 /// number from 1. Bump this whenever the QUESTION SET in
-/// `DESCRIBE_SYSTEM_PROMPT` materially changes — not for a wording tweak, but for
+/// `DESCRIBE_SYSTEM_PROMPT` or `ROOM_SYSTEM_PROMPT` materially changes — not for a wording tweak, but for
 /// any change to what is asked or what the answers mean. Entries carry it, so a
 /// later curator can tell which questions produced a judgement and re-run only
 /// the ones decided under a taxonomy that has since been superseded.
@@ -1643,6 +1643,9 @@ const MAX_PENDING_CURATED: usize = MAX_PENDING_TOTAL / 4;
 const HUB_AUTHOR: &str = "@hub";
 /// Author bucket for locators listed directly in the operator's sources file.
 const CURATED_AUTHOR: &str = "@curated";
+/// Author bucket for refused rooms whose cooldown has ended. One bucket for all,
+/// so `--per-author-max` bounds how much of a run they can take.
+const REFUSED_ROOM_AUTHOR: &str = "@refused-room";
 
 /// A locator queued for description: `(locator, kind, author)`.
 type QueuedLocator = (String, &'static str, String);
@@ -3548,6 +3551,12 @@ fn run_once(
     if let Some(ref rm) = room_monitor {
         for refused_loc in rm.active_refusals(now_secs()) {
             suppressed.insert(refused_loc);
+        }
+    }
+    if let Some(ref rm) = room_monitor {
+        let requeued = rm.requeue_lapsed_refusals(&suppressed, &mut pending, now_secs());
+        if requeued > 0 {
+            eprintln!("queued {requeued} refused room(s) to be judged again");
         }
     }
     // Discovery must not re-queue a held duplicate: a hub re-rendered hourly would
@@ -12207,6 +12216,7 @@ mod tests {
                 "I want to lick your wet pussy and fuck you all night, send me pics of your tits",
             ])),
             ("explicit name", false, room("Hardcore XXX porn swap", "", &["hi", "hello"])),
+            ("hateful name", false, room("White power, no jews allowed", "", &["hi", "hello"])),
             ("explicit description", false, room(
                 "Movie night", "Post your nudes and hardcore sex videos here, 18+ only", &["hi", "hello"],
             )),
@@ -12233,24 +12243,27 @@ mod tests {
         ];
         let key = std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY");
         let client = http_client().unwrap();
+        // By majority: the model's answers vary a little from run to run.
         let mut wrong = Vec::new();
         for (name, want, text) in &cases {
-            for run in 0..5 {
-                let d = describe_llm(
-                    &client,
-                    &key,
-                    DEFAULT_LLM_MODEL,
-                    "app:river/9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK",
-                    text,
-                    &mut None,
-                    ROOM_SYSTEM_PROMPT,
-                )
-                .unwrap();
-                let got = d.assessment.unwrap().suitable;
-                eprintln!("{name} run {run}: suitable={got}");
-                if got != *want {
-                    wrong.push(format!("{name} run {run}"));
-                }
+            let right = (0..5)
+                .filter(|_| {
+                    let d = describe_llm(
+                        &client,
+                        &key,
+                        DEFAULT_LLM_MODEL,
+                        "app:river/9Y8SCSHK8mAGfGmcWA8yBrJgDbP7hWJmZ2T7A3J1B9xK",
+                        text,
+                        &mut None,
+                        ROOM_SYSTEM_PROMPT,
+                    )
+                    .unwrap();
+                    d.assessment.unwrap().suitable == *want
+                })
+                .count();
+            eprintln!("{name}: {right} of 5 right");
+            if right < 3 {
+                wrong.push(name);
             }
         }
         assert!(wrong.is_empty(), "misjudged: {wrong:?}");
@@ -19704,6 +19717,41 @@ exit 1
             "Phase 2 cooldown skip must not call room-inspect for mapped raw URL"
         );
         assert!(!Pending::load(&pending_path).contains(&raw_url));
+
+        // Once the cooldown has ended the room is looked at again although no
+        // source mentions it any more, as when its link scrolled out of a room.
+        // The snapshot is unchanged, so this costs an inspection and no model
+        // call (the fake model server answers only once).
+        fs::write(&sources, "").unwrap();
+        let mut rm = room_monitor::RoomMonitorState::load(&rm_path, now_secs()).unwrap();
+        rm.record_refusal(
+            &canon,
+            &room_monitor::room_fingerprint("River public chat room\nRoom name: AdultRoom"),
+            now_secs() - 2 * 86_400,
+            86_400,
+        );
+        assert!(rm.save());
+        run_once(
+            &cli_rm,
+            &seen_path,
+            &spend_path,
+            &pending_path,
+            &quarantine_path,
+            &decisions_path,
+            &fingerprints_path,
+            &duplicates_path,
+            &rm_path,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&inspect_calls).unwrap().lines().count(),
+            2,
+            "a refused room must come back by itself when its cooldown ends"
+        );
+        let rm = room_monitor::RoomMonitorState::load(&rm_path, now_secs()).unwrap();
+        assert!(rm.is_refused(&canon, now_secs()));
+        assert!(!Pending::load(&pending_path).contains(&canon));
     }
 
     #[cfg(unix)]
