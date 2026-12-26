@@ -37,6 +37,11 @@ pub(crate) const DEFAULT_ROOM_REFUSAL_COOLDOWN_SECS: u64 = 86_400;
 /// the monitor does not recheck an unchanged room.
 const UNCHANGED_ROOM_REFUSAL_SECS: u64 = 30 * 86_400;
 
+/// How long a refusal is kept after that (30 days), so that the room is queued
+/// and judged again rather than forgotten. Judging it replaces or removes the
+/// refusal; the limit is for rooms that can no longer be read.
+const LAPSED_ROOM_REFUSAL_TTL_SECS: u64 = 30 * 86_400;
+
 /// Default minimum interval (seconds) between `room-refresh` / re-inspecting an
 /// indexed room in normal/daemon crawl runs (1 hour). Standalone `--room-monitor`
 /// defaults to 0 (inspect every room immediately).
@@ -467,7 +472,10 @@ impl RoomMonitorState {
                         continue;
                     };
                     let refusal = RoomRefusal { until, refused };
-                    if until.max(refusal.unchanged_until()) > now {
+                    let keep_until = refusal
+                        .unchanged_until()
+                        .saturating_add(LAPSED_ROOM_REFUSAL_TTL_SECS);
+                    if until.max(keep_until) > now {
                         st.refusals.insert((*loc).to_string(), refusal);
                     } else {
                         st.dirty = true;
@@ -2319,6 +2327,9 @@ mod tests {
         let mut decisions = DecisionLog::open(&decisions_path);
         let mut monitor = RoomMonitorState::load(&monitor_path, 10_000).unwrap();
 
+        // Refused once, then listed again by a curator: passing clears the refusal.
+        monitor.record_refusal(&room_loc, &room_fingerprint("old"), 5_000, 1);
+
         // Pass 1: initial safety check runs the LLM (1 call) and records the fingerprint.
         let mut ledger = SpendLedger::load(&dir.path().join("spend.txt"), 10_000);
         let mut budget = Budget::new(&mut ledger, 10, 100, 10, 5_000_000, &prices);
@@ -2363,6 +2374,7 @@ mod tests {
         assert_eq!(llm_calls, 1);
         assert_eq!(s1.checked_llm, 1);
         assert_eq!(s1.delisted, 0);
+        assert!(monitor.remembered_refusals().is_empty());
 
         // Pass 2: unchanged content (quiet room) skips the LLM at zero token cost.
         let mut ledger2 = SpendLedger::load(&dir.path().join("spend2.txt"), 10_100);
@@ -3175,7 +3187,20 @@ JSON
             "a skip is not a new decision: {log}"
         );
 
-        let (v, calls) = index_snapshot(dir.path(), t0 + 30 * day, owner, "bad room", true);
+        // Then it is queued and judged afresh, unless something else holds it.
+        let lapsed = t0 + 30 * day;
+        let rm = RoomMonitorState::load(&dir.path().join("monitor.txt"), lapsed).unwrap();
+        let mut pending = Pending::load(&dir.path().join("pending.txt"));
+        let held = HashSet::from([loc.clone()]);
+        assert_eq!(rm.requeue_lapsed_refusals(&held, &mut pending, lapsed), 0);
+        let none = HashSet::new();
+        assert_eq!(
+            rm.requeue_lapsed_refusals(&none, &mut pending, lapsed - 1),
+            0
+        );
+        assert_eq!(rm.requeue_lapsed_refusals(&none, &mut pending, lapsed), 1);
+        assert!(pending.contains(&loc));
+        let (v, calls) = index_snapshot(dir.path(), lapsed, owner, "bad room", true);
         assert!(matches!(v, Verdict::Indexed), "the refusal must lapse");
         assert_eq!(calls, 1);
     }
@@ -3187,7 +3212,7 @@ JSON
         let fp = room_fingerprint("x");
         let now = 100 * 86_400u64;
         let (later, recent) = (now + 5, now - 2 * 86_400);
-        let stale = now - UNCHANGED_ROOM_REFUSAL_SECS;
+        let stale = now - UNCHANGED_ROOM_REFUSAL_SECS - LAPSED_ROOM_REFUSAL_TTL_SECS;
         fs::write(
             &path,
             format!(
