@@ -4176,6 +4176,21 @@ const RECHECK_INTERVAL_SECS: u64 = 20 * 3600;
 /// hiccuped" becomes "this is probably actually down".
 const RECHECK_UNREACHABLE_STRIKES: u32 = 3;
 
+/// A site that fails often is also stamped, without three misses in a row: this
+/// many misses among its last [`RECHECK_WINDOW`] checks that proved something.
+/// Consecutive misses alone let FreeList stay listed through 11 failed nights in
+/// 23 (December 2026), because it answered now and then. Over those nights the
+/// other 140 to 175 sites had one miss between them, leaving out one that was gone
+/// throughout, so four in two weeks is far outside ordinary network trouble.
+const RECHECK_WINDOW_MISSES: usize = 4;
+const RECHECK_WINDOW: usize = 14;
+
+/// Good checks in a row before an `unreachable` stamp is lifted. Atlas hides
+/// stamped sites, so lifting it on one good night would make a flaky site come
+/// and go. FreeList never managed more than three. The same run also clears the
+/// misses before it, so a restored site is not hidden again by a single miss.
+const RECHECK_RESTORE_GOOD: usize = 5;
+
 /// The `verified.status` value the sweep stamps on a resource it found gone.
 const UNREACHABLE_STATUS: &str = "unreachable";
 
@@ -5084,8 +5099,9 @@ fn recheck_update(
 
 /// Per-subject re-verification bookkeeping: `next_check_due`,
 /// `current_interval_secs`, the LAST content fingerprint checked, when it was
-/// last checked, and how many checks in a row found the resource unreachable.
-#[derive(Clone, Copy)]
+/// last checked, how many checks in a row found the resource unreachable, and how
+/// the recent checks went.
+#[derive(Clone)]
 struct RecheckEntry {
     next_check_due: u64,
     current_interval_secs: u64,
@@ -5098,6 +5114,40 @@ struct RecheckEntry {
     described: bool,
     last_checked_at: u64,
     consecutive_unreachable: u32,
+    /// The last [`RECHECK_WINDOW`] checks that proved something, oldest first:
+    /// [`CHECK_MISS`] or [`CHECK_GOOD`]. Inconclusive checks, thin renders and
+    /// our own outages are left out.
+    history: String,
+}
+
+const CHECK_MISS: char = 'x';
+const CHECK_GOOD: char = 'o';
+
+impl RecheckEntry {
+    fn push_check(&mut self, check: char) {
+        self.history.push(check);
+        // Enough good checks in a row wipe the slate: see `RECHECK_RESTORE_GOOD`.
+        let keep = if self.good_streak() >= RECHECK_RESTORE_GOOD {
+            RECHECK_RESTORE_GOOD
+        } else {
+            RECHECK_WINDOW
+        };
+        // One byte per check, so this is a character boundary.
+        let excess = self.history.len().saturating_sub(keep);
+        self.history.drain(..excess);
+    }
+
+    fn good_streak(&self) -> usize {
+        self.history
+            .chars()
+            .rev()
+            .take_while(|c| *c == CHECK_GOOD)
+            .count()
+    }
+
+    fn misses(&self) -> usize {
+        self.history.matches(CHECK_MISS).count()
+    }
 }
 
 /// The re-verification sweep's persisted schedule, keyed by `subject_id`.
@@ -5166,7 +5216,7 @@ impl RecheckSchedule {
         let mut entries = HashMap::new();
         if let Ok(body) = fs::read_to_string(path) {
             for line in body.lines() {
-                let mut f = line.splitn(6, '\t');
+                let mut f = line.splitn(7, '\t');
                 let (
                     Some(subject),
                     Some(due),
@@ -5195,6 +5245,19 @@ impl RecheckSchedule {
                 else {
                     continue;
                 };
+                // Files written before the history column have six fields: the
+                // run of misses is all they say about earlier checks.
+                let history = match f.next() {
+                    None => String::from(CHECK_MISS)
+                        .repeat((consecutive_unreachable as usize).min(RECHECK_WINDOW)),
+                    Some(h)
+                        if h.len() <= RECHECK_WINDOW
+                            && h.chars().all(|c| c == CHECK_MISS || c == CHECK_GOOD) =>
+                    {
+                        h.to_string()
+                    }
+                    Some(_) => continue,
+                };
                 let decoded = decode_recheck_hash(hash);
                 entries.insert(
                     subject.to_string(),
@@ -5209,6 +5272,7 @@ impl RecheckSchedule {
                         described: decoded.is_some_and(|(_, d)| d),
                         last_checked_at,
                         consecutive_unreachable,
+                        history,
                     },
                 );
             }
@@ -5232,12 +5296,13 @@ impl RecheckSchedule {
             .iter()
             .map(|(subject, e)| {
                 format!(
-                    "{subject}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{subject}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     e.next_check_due,
                     e.current_interval_secs,
                     encode_recheck_hash(e.last_content_hash, e.described),
                     e.last_checked_at,
-                    e.consecutive_unreachable
+                    e.consecutive_unreachable,
+                    e.history
                 )
             })
             .collect();
@@ -5285,6 +5350,7 @@ impl RecheckSchedule {
                 described: false,
                 last_checked_at: now,
                 consecutive_unreachable: 0,
+                history: String::new(),
             },
         );
         self.dirty = true;
@@ -5360,16 +5426,37 @@ impl RecheckSchedule {
         }
     }
 
-    /// Record a miss. Returns true once this is the
-    /// `RECHECK_UNREACHABLE_STRIKES`th consecutive one.
+    /// The site answered with real content, not just a thin render.
+    fn record_good(&mut self, subject: &str) {
+        if let Some(e) = self.entries.get_mut(subject) {
+            e.push_check(CHECK_GOOD);
+            self.dirty = true;
+        }
+    }
+
+    /// Good checks in a row, counted up to `RECHECK_RESTORE_GOOD`.
+    fn good_streak(&self, subject: &str) -> usize {
+        self.entries.get(subject).map_or(0, |e| e.good_streak())
+    }
+
+    /// Whether a stamped site has been good for long enough to be listed again.
+    fn may_restore(&self, subject: &str) -> bool {
+        self.good_streak(subject) >= RECHECK_RESTORE_GOOD
+    }
+
+    /// Record a miss. Returns true if the site should now be stamped: this is the
+    /// `RECHECK_UNREACHABLE_STRIKES`th consecutive miss, or the
+    /// `RECHECK_WINDOW_MISSES`th within the last `RECHECK_WINDOW` checks.
     fn record_unreachable(&mut self, subject: &str, now: u64) -> bool {
         let Some(e) = self.entries.get_mut(subject) else {
             return false;
         };
         e.consecutive_unreachable = e.consecutive_unreachable.saturating_add(1);
+        e.push_check(CHECK_MISS);
         e.last_checked_at = now;
         self.dirty = true;
         e.consecutive_unreachable >= RECHECK_UNREACHABLE_STRIKES
+            || e.misses() >= RECHECK_WINDOW_MISSES
     }
 }
 
@@ -5690,13 +5777,29 @@ fn run_recheck_pass(
         // true: unchanged content the published description reflects, or a
         // correction (which writes `live` itself). A site that came back
         // changed, or whose change could not be described, keeps its stamp.
+        //
+        // Atlas hides stamped sites, so one good check is not enough either: see
+        // `RECHECK_RESTORE_GOOD`.
         let stamped = e.verified_status.as_deref() == Some(UNREACHABLE_STATUS);
         // Same widened view `index_page` classifies from, so a re-checked
         // resource is judged by the identical rule a freshly-discovered one is.
         let body = page.text_for_classification();
         let print = content_print(&body);
         let visible = print.visible;
-        match content_verdict(schedule.last_hash(&e.subject_id), print) {
+        let verdict = content_verdict(schedule.last_hash(&e.subject_id), print);
+        if verdict != ContentVerdict::ThinRender {
+            schedule.record_good(&e.subject_id);
+        }
+        let may_restore = schedule.may_restore(&e.subject_id);
+        if stamped {
+            eprintln!(
+                "  recheck: {} is marked unreachable and answered: {} good checks in a \
+                 row, {RECHECK_RESTORE_GOOD} needed to restore it",
+                e.subject_id,
+                schedule.good_streak(&e.subject_id)
+            );
+        }
+        match verdict {
             // A first sighting is taken as described: the published text is all
             // there is to go on. Not so for a site stamped unreachable, which may
             // have changed while it was down (or the schedule was lost while it
@@ -5711,7 +5814,7 @@ fn run_recheck_pass(
                 unchanged += 1;
                 let described = schedule.described(&e.subject_id);
                 schedule.record(&e.subject_id, print, described, now);
-                if stamped && described {
+                if stamped && described && may_restore {
                     match recheck_update(cli, &e.subject_id, e.version, "live", None) {
                         Ok(()) => restored += 1,
                         Err(err) => eprintln!(
@@ -5734,6 +5837,13 @@ fn run_recheck_pass(
                 continue;
             }
             ContentVerdict::Baseline | ContentVerdict::Changed => {}
+        }
+        // Publishing a correction lifts the stamp, so it waits too. The change
+        // stays pending: no fingerprint is recorded and no model is called.
+        if stamped && !may_restore {
+            schedule.reschedule(&e.subject_id, now);
+            inconclusive += 1;
+            continue;
         }
         // No key, or no budget: the fingerprint is NOT recorded, so the change
         // is still pending and the next pass sees it again. Rescheduled all the
@@ -5761,6 +5871,20 @@ fn run_recheck_pass(
             .filter(|p| fetch_inconclusive(p).is_none())
             .map(|p| content_print(&p.text_for_classification()));
         if confirmed != Some(print) {
+            // A page whose text differs on every render never confirms, so waiting
+            // for that would hide a working site for good. Once it has been good
+            // for long enough, and this second render is real content too, it is
+            // listed again as it was, like any such page that was never stamped.
+            let answered_twice = confirmed.is_some_and(|p| p.visible >= MIN_DESCRIBABLE_CHARS);
+            if stamped && may_restore && schedule.described(&e.subject_id) && answered_twice {
+                match recheck_update(cli, &e.subject_id, e.version, "live", None) {
+                    Ok(()) => restored += 1,
+                    Err(err) => eprintln!(
+                        "  recheck: {} answered but could not be restored to live ({err:#})",
+                        e.subject_id
+                    ),
+                }
+            }
             eprintln!(
                 "  recheck: {} inconclusive (changed, but a second render did not \
                  match) — nothing recorded",
@@ -5928,9 +6052,10 @@ fn run_recheck_pass(
     // Misses, now that the pass is over: an outage of our own (across the
     // whole pass, or within one app's group while the rest of the network
     // answers) is no evidence about any one site, so its misses are not
-    // strikes. Otherwise each miss is a strike, and the third in a row stamps
-    // the entry, unless it is already on record (stamping again would mint a
-    // signed version every day the site stays down).
+    // strikes. Otherwise each miss is a strike, and the third in a row, or the
+    // fourth in two weeks of checks, stamps the entry, unless it is already on
+    // record (stamping again would mint a signed version every day the site stays
+    // down).
     let (failed, attempted) = groups
         .values()
         .fold((0, 0), |(f, a), &(gf, ga)| (f + gf, a + ga));
@@ -13313,8 +13438,16 @@ mod tests {
                 .count(),
             4
         );
-        // Only described, unchanged content lifts a stamp.
-        assert!(pass.contains("if stamped && described {"));
+        // Only a described site that has been good for long enough loses its
+        // stamp, and until then no model call is spent on it.
+        assert!(pass.contains("if stamped && described && may_restore {"));
+        assert!(pass.contains("if stamped && may_restore && schedule.described(&e.subject_id)"));
+        assert!(verdict < at("if stamped && !may_restore {"));
+        assert!(at("if stamped && !may_restore {") < at("budget.would_take("));
+        assert_eq!(pass.matches("e.version, \"live\",").count(), 3);
+        // A thin render is not a good check.
+        assert!(pass.contains("if verdict != ContentVerdict::ThinRender {"));
+        assert_eq!(pass.matches("schedule.record_good(").count(), 1);
     }
 
     fn page(rendered: bool, truncated: bool, extra: usize) -> Page {
@@ -13669,30 +13802,126 @@ mod tests {
         let f = TmpFile::new("recheck-unreachable");
         let mut s = RecheckSchedule::load(f.path());
         let now = 1_000_000;
-        s.seed_if_new("sub1", now);
-
-        assert!(!s.record_unreachable("sub1", now), "strike 1 of 3");
-        assert!(!s.record_unreachable("sub1", now), "strike 2 of 3");
-        // A successful check between misses must clear the streak.
-        s.record_checked("sub1", print(1), now);
-        assert_eq!(s.entries.get("sub1").unwrap().consecutive_unreachable, 0);
-        assert!(!s.record_unreachable("sub1", now), "strike 1 of 3, again");
-        assert!(!s.record_unreachable("sub1", now), "strike 2 of 3, again");
+        for id in ["sub1", "sub2", "sub3"] {
+            s.seed_if_new(id, now);
+            assert!(!s.record_unreachable(id, now), "strike 1 of 3");
+            assert!(!s.record_unreachable(id, now), "strike 2 of 3");
+        }
         assert!(
             s.record_unreachable("sub1", now),
             "the THIRD consecutive miss must trip the threshold"
         );
+        // A successful check between misses must clear the streak.
+        s.record_checked("sub2", print(1), now);
+        assert_eq!(s.entries.get("sub2").unwrap().consecutive_unreachable, 0);
+        assert!(!s.record_unreachable("sub2", now), "strike 1 of 3, again");
+        assert_eq!(s.last_hash("sub2"), Some(print(1)));
         // Any answer breaks the run, even one whose content was not recorded.
-        s.answered("sub1");
+        s.answered("sub3");
         assert!(
-            !s.record_unreachable("sub1", now),
+            !s.record_unreachable("sub3", now),
             "strike 1 of 3 after an answer"
         );
-        assert_eq!(
-            s.last_hash("sub1"),
-            Some(print(1)),
-            "answered keeps the fingerprint"
+    }
+
+    /// Replays nights of checks (`x` a miss, `o` a good check, `t` a thin render,
+    /// `-` no evidence) through the schedule as `run_recheck_pass` does,
+    /// reloading it from disk every night. Returns whether the entry is stamped
+    /// unreachable after each night.
+    fn replay(nights: &str) -> Vec<bool> {
+        let f = TmpFile::new("recheck-replay");
+        let mut stamped = false;
+        let mut out = Vec::new();
+        for (i, night) in nights.chars().enumerate() {
+            let now = 1_000_000 + i as u64 * 86_400;
+            let mut s = RecheckSchedule::load(f.path());
+            s.seed_if_new("sub1", now);
+            match night {
+                'x' => stamped |= s.record_unreachable("sub1", now),
+                'o' => {
+                    s.answered("sub1");
+                    s.record_good("sub1");
+                    s.record_checked("sub1", print(1), now);
+                    stamped &= !s.may_restore("sub1");
+                }
+                't' => s.answered("sub1"),
+                '-' => {}
+                other => panic!("unknown night {other:?}"),
+            }
+            s.reschedule("sub1", now);
+            assert!(s.save());
+            out.push(stamped);
+        }
+        out
+    }
+
+    /// The site this rule exists for, as the journal recorded it nightly from
+    /// 3 to 25 December 2026 (the 4 December pass checked nothing). It answered
+    /// just often enough to keep resetting the run of misses, and one good night
+    /// was enough to list it again.
+    #[test]
+    fn the_freelist_pattern_is_marked_and_stays_marked() {
+        let nights = "x-oooxooxxxxxxooxoxotox";
+        assert_eq!(nights.matches('x').count(), 11);
+        let stamped = replay(nights);
+        // The fourth miss, on 12 December.
+        assert_eq!(stamped.iter().position(|s| *s), Some(9));
+        assert!(
+            stamped[9..].iter().all(|s| *s),
+            "a good night or two must not list it again: {stamped:?}"
         );
+    }
+
+    #[test]
+    fn frequent_misses_mark_a_site_without_three_in_a_row() {
+        assert_eq!(
+            replay("xoxoxox"),
+            [false, false, false, false, false, false, true]
+        );
+        // Three misses spread out are not enough, nor is any single one.
+        assert!(!replay("xoxooxoooo").contains(&true));
+        // Misses older than the window are forgotten.
+        assert!(!replay("xooooxooooxoooox").contains(&true));
+        assert!(
+            replay("xoooxoooxooox").contains(&true),
+            "13 checks, inside it"
+        );
+    }
+
+    #[test]
+    fn a_marked_site_returns_after_five_good_checks_in_a_row() {
+        assert_eq!(
+            replay("xxxooooo"),
+            [false, false, true, true, true, true, true, false]
+        );
+        // A miss starts the count again; a night that proves nothing does not,
+        // but does not count either.
+        assert_eq!(replay("xxxooooxoooo").last(), Some(&true));
+        assert_eq!(replay("xxxoo-tooo")[8..], [true, false]);
+        assert_eq!(replay("xxxttttttt").last(), Some(&true));
+        // Its old misses are forgiven with it, so one new miss does not hide it.
+        assert_eq!(replay("xxxxxxooooox").last(), Some(&false));
+    }
+
+    /// A schedule written before the check history existed keeps its fingerprint
+    /// and its run of misses, and a damaged history drops the line like any
+    /// other damaged field.
+    #[test]
+    fn a_schedule_without_a_check_history_still_loads() {
+        let f = TmpFile::new("recheck-no-history");
+        fs::write(
+            f.path(),
+            "old\t100\t100\tp2:42:99\t1\t2\n\
+             bad\t100\t100\tp2:42:99\t1\t2\tox?\n\
+             good\t100\t100\tp2:42:99\t1\t0\txooooo\n",
+        )
+        .unwrap();
+        let mut s = RecheckSchedule::load(f.path());
+        assert!(s.last_hash("old").is_some());
+        assert!(!s.may_restore("old"));
+        assert!(!s.entries.contains_key("bad"));
+        assert!(s.may_restore("good"));
+        assert!(s.record_unreachable("old", 200), "the third in a row");
     }
 
     /// A subject dropped from the live index (removed, tombstoned) must not be

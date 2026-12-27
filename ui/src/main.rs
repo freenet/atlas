@@ -8,7 +8,7 @@ use std::cell::RefCell;
 
 #[cfg(test)]
 use atlas_common::SubjectId;
-use atlas_common::{IndexEntry, IndexState, Kind, Locator};
+use atlas_common::{IndexEntry, IndexState, Kind, Locator, VerifyStatus};
 use dioxus::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use freenet_stdlib::client_api::{
@@ -184,17 +184,14 @@ fn App() -> Element {
     let safe_on = safe();
 
     // `total` is the header count and must describe what is actually browsable,
-    // so it counts entries that survive safe search but is deliberately blind to
-    // the search query -- the per-query count is the separate "N results" line.
+    // so it counts only `browsable` entries but is deliberately blind to the
+    // search query -- the per-query count is the separate "N results" line.
     // Counting all live entries here would claim 63 while the grid can only ever
     // reach 61.
     let (total, entries): (usize, Vec<IndexEntry>) = match STATE.read().as_ref() {
         Some(state) => {
-            let mut v: Vec<IndexEntry> = state
-                .live_entries()
-                .filter(|e| passes_safe_search(e, safe_on))
-                .cloned()
-                .collect();
+            let mut v: Vec<IndexEntry> =
+                browsable(state.live_entries(), safe_on).cloned().collect();
             v.sort_by(|a, b| {
                 b.featured
                     .cmp(&a.featured)
@@ -498,6 +495,28 @@ fn kind_label(kind: &Kind) -> &str {
     }
 }
 
+/// The entries a visitor can be shown: the grid, the search results and the
+/// header count all start from these.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn browsable<'a>(
+    entries: impl Iterator<Item = &'a IndexEntry>,
+    safe: bool,
+) -> impl Iterator<Item = &'a IndexEntry> {
+    entries.filter(move |e| !is_unreachable(e) && passes_safe_search(e, safe))
+}
+
+/// Whether the crawler found this entry broken. It keeps checking hidden
+/// entries and lifts the mark once they work again.
+///
+/// Matches the one status that says so. Most entries have no `verified` at all,
+/// and an unknown status is no evidence that a site is down, so both stay shown.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn is_unreachable(e: &IndexEntry) -> bool {
+    e.verified
+        .as_ref()
+        .is_some_and(|v| v.status.as_str() == VerifyStatus::UNREACHABLE)
+}
+
 /// `localStorage` key holding the visitor's safe-search choice.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const SAFE_SEARCH_KEY: &str = "atlas.safe_search";
@@ -592,7 +611,7 @@ fn matches_query(e: &IndexEntry, q: &str) -> bool {
 
 // Native-only: everything above this point that touches `web_sys` needs the
 // `wasm32` target to compile at all, so these run against the pure functions
-// only (`matches_query`, `kind_label`, `passes_safe_search`,
+// only (`matches_query`, `kind_label`, `browsable`, `passes_safe_search`,
 // `has_adult_sections`), via `cargo test -p atlas-ui` on the host target. There
 // is no test harness in this crate for the rendered component tree itself.
 //
@@ -602,7 +621,7 @@ fn matches_query(e: &IndexEntry, q: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atlas_common::{Audience, Classification, Volatility};
+    use atlas_common::{Audience, Classification, Verification, Volatility};
 
     fn entry(title: &str, snippet: &str, tags: &[&str]) -> IndexEntry {
         IndexEntry {
@@ -640,6 +659,47 @@ mod tests {
             }),
             ..entry("A classified entry", "snippet", &[])
         }
+    }
+
+    fn verified(title: &str, status: &str) -> IndexEntry {
+        IndexEntry {
+            verified: Some(Verification {
+                last_verified_at: 1_700_000_000,
+                status: VerifyStatus::new(status),
+            }),
+            ..entry(title, "snippet", &[])
+        }
+    }
+
+    /// A site the crawler found broken is left out, whatever safe search says.
+    /// Everything else stays: most entries have never been stamped at all, and a
+    /// status this build does not know is not evidence that a site is down.
+    #[test]
+    fn only_unreachable_entries_are_left_out_whatever_safe_search_says() {
+        let all = [
+            verified("down", VerifyStatus::UNREACHABLE),
+            verified("live", VerifyStatus::LIVE),
+            verified("changed", VerifyStatus::CHANGED),
+            verified("unknown", "whatever-2031"),
+            entry("never verified", "snippet", &[]),
+        ];
+        for safe in [true, false] {
+            let shown: Vec<&str> = browsable(all.iter(), safe)
+                .map(|e| e.title.as_str())
+                .collect();
+            assert_eq!(shown, ["live", "changed", "unknown", "never verified"]);
+        }
+    }
+
+    /// Hiding broken sites must not replace the safe-search filter.
+    #[test]
+    fn browsable_still_applies_safe_search() {
+        let all = [
+            classified(Audience::new(Audience::ADULT), false),
+            classified(Audience::new(Audience::GENERAL), false),
+        ];
+        assert_eq!(browsable(all.iter(), true).count(), 1);
+        assert_eq!(browsable(all.iter(), false).count(), 2);
     }
 
     /// An empty query must not filter anything out -- the grid's default state

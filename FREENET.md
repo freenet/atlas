@@ -39,7 +39,7 @@ index address does not move.**
 | `ext.cv` | Owner-signed `configuration_version` the title was read at. A read at a lower version is ignored as stale. |
 | `ext.rv` | Room-descriptor schema version, `1`. |
 | `tags`, `class`, `featured` | Curator-asserted, as for any entry. Unclassified rooms are hidden by safe search. |
-| `verified` | When Atlas last read the room's signed state: `live` (read and valid) or `unreachable` (a read proved nothing; not a takedown). |
+| `verified` | When Atlas last read the room's signed state: `live` (read and valid) or `unreachable` (a read proved nothing; not a takedown). The Atlas site leaves `unreachable` entries out of its list and search until a later read succeeds. |
 
 **Identity.** The room's identity is the owner key. It survives room-WASM
 re-keys because River derives the contract from the owner key plus the CURRENT
