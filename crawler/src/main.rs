@@ -5387,6 +5387,15 @@ impl RecheckSchedule {
         self.record(subject, hash, false, now);
     }
 
+    /// Undo a recorded change, so the next check sees it again.
+    fn put_back(&mut self, subject: &str, hash: Option<ThinPrint>, described: bool) {
+        if let Some(e) = self.entries.get_mut(subject) {
+            e.last_content_hash = hash;
+            e.described = described;
+            self.dirty = true;
+        }
+    }
+
     /// Whether the published description reflects the recorded fingerprint.
     fn described(&self, subject: &str) -> bool {
         self.entries.get(subject).is_some_and(|e| e.described)
@@ -5426,7 +5435,7 @@ impl RecheckSchedule {
         }
     }
 
-    /// The site answered with real content, not just a thin render.
+    /// The site answered as it should: see [`counts_as_good`].
     fn record_good(&mut self, subject: &str) {
         if let Some(e) = self.entries.get_mut(subject) {
             e.push_check(CHECK_GOOD);
@@ -5537,6 +5546,14 @@ fn content_verdict(prev: Option<ThinPrint>, fresh: ThinPrint) -> ContentVerdict 
         None => ContentVerdict::Baseline,
         Some(_) => ContentVerdict::Changed,
     }
+}
+
+/// Whether an answer counts as a good check. A thin render may be a loading
+/// shell or an error page, so it does not, unless the site has never shown more
+/// (no fingerprint is ever recorded for one): then thin is how it looks when it
+/// works, and nothing else could bring it back once it is marked unreachable.
+fn counts_as_good(prev: Option<ThinPrint>, verdict: &ContentVerdict) -> bool {
+    *verdict != ContentVerdict::ThinRender || prev.is_none()
 }
 
 /// The recheckable entries this pass checks, longest-waiting first, at most
@@ -5786,11 +5803,14 @@ fn run_recheck_pass(
         let body = page.text_for_classification();
         let print = content_print(&body);
         let visible = print.visible;
-        let verdict = content_verdict(schedule.last_hash(&e.subject_id), print);
-        if verdict != ContentVerdict::ThinRender {
+        let prev = schedule.last_hash(&e.subject_id);
+        let prev_described = schedule.described(&e.subject_id);
+        let verdict = content_verdict(prev, print);
+        let good = counts_as_good(prev, &verdict);
+        if good {
             schedule.record_good(&e.subject_id);
         }
-        let may_restore = schedule.may_restore(&e.subject_id);
+        let may_restore = good && schedule.may_restore(&e.subject_id);
         if stamped {
             eprintln!(
                 "  recheck: {} is marked unreachable and answered: {} good checks in a \
@@ -5832,6 +5852,15 @@ fn run_recheck_pass(
                      fingerprint to match — treating as a bad render, nothing recorded",
                     e.subject_id
                 );
+                if stamped && may_restore {
+                    match recheck_update(cli, &e.subject_id, e.version, "live", None) {
+                        Ok(()) => restored += 1,
+                        Err(err) => eprintln!(
+                            "  recheck: {} answered but could not be restored to live ({err:#})",
+                            e.subject_id
+                        ),
+                    }
+                }
                 schedule.reschedule(&e.subject_id, now);
                 inconclusive += 1;
                 continue;
@@ -5988,6 +6017,13 @@ fn run_recheck_pass(
                              flagging for review",
                             e.subject_id
                         );
+                        // The correction is what lists a stamped site again, so
+                        // for one of those it is worth paying for once more
+                        // tomorrow. Any other site is listed either way.
+                        if stamped {
+                            schedule.put_back(&e.subject_id, prev, prev_described);
+                            schedule.save();
+                        }
                         if decisions.record(
                             &e.locator,
                             Outcome::FlaggedOnRecheck,
@@ -13444,10 +13480,14 @@ mod tests {
         assert!(pass.contains("if stamped && may_restore && schedule.described(&e.subject_id)"));
         assert!(verdict < at("if stamped && !may_restore {"));
         assert!(at("if stamped && !may_restore {") < at("budget.would_take("));
-        assert_eq!(pass.matches("e.version, \"live\",").count(), 3);
-        // A thin render is not a good check.
-        assert!(pass.contains("if verdict != ContentVerdict::ThinRender {"));
+        assert_eq!(pass.matches("e.version, \"live\",").count(), 4);
+        // What counts as a good check is decided in one place, before anything
+        // asks whether the site may be restored.
         assert_eq!(pass.matches("schedule.record_good(").count(), 1);
+        assert!(at("counts_as_good(") < at("schedule.record_good("));
+        assert!(at("schedule.record_good(") < at("schedule.may_restore("));
+        // A correction that did not publish leaves a hidden site's change pending.
+        assert!(at("Some(&desc)") < at("schedule.put_back("));
     }
 
     fn page(rendered: bool, truncated: bool, extra: usize) -> Page {
@@ -13815,7 +13855,12 @@ mod tests {
         s.record_checked("sub2", print(1), now);
         assert_eq!(s.entries.get("sub2").unwrap().consecutive_unreachable, 0);
         assert!(!s.record_unreachable("sub2", now), "strike 1 of 3, again");
-        assert_eq!(s.last_hash("sub2"), Some(print(1)));
+        s.answered("sub2");
+        assert_eq!(
+            s.last_hash("sub2"),
+            Some(print(1)),
+            "answered keeps the fingerprint"
+        );
         // Any answer breaks the run, even one whose content was not recorded.
         s.answered("sub3");
         assert!(
@@ -13844,7 +13889,13 @@ mod tests {
                     s.record_checked("sub1", print(1), now);
                     stamped &= !s.may_restore("sub1");
                 }
-                't' => s.answered("sub1"),
+                't' => {
+                    s.answered("sub1");
+                    if counts_as_good(s.last_hash("sub1"), &ContentVerdict::ThinRender) {
+                        s.record_good("sub1");
+                        stamped &= !s.may_restore("sub1");
+                    }
+                }
                 '-' => {}
                 other => panic!("unknown night {other:?}"),
             }
@@ -13881,11 +13932,8 @@ mod tests {
         // Three misses spread out are not enough, nor is any single one.
         assert!(!replay("xoxooxoooo").contains(&true));
         // Misses older than the window are forgotten.
-        assert!(!replay("xooooxooooxoooox").contains(&true));
-        assert!(
-            replay("xoooxoooxooox").contains(&true),
-            "13 checks, inside it"
-        );
+        assert!(!replay("xooooxooooxooox").contains(&true), "15 checks");
+        assert!(replay("xoooxooooxooox").contains(&true), "14 checks");
     }
 
     #[test]
@@ -13898,9 +13946,40 @@ mod tests {
         // but does not count either.
         assert_eq!(replay("xxxooooxoooo").last(), Some(&true));
         assert_eq!(replay("xxxoo-tooo")[8..], [true, false]);
-        assert_eq!(replay("xxxttttttt").last(), Some(&true));
+        assert_eq!(replay("oxxxttttttt").last(), Some(&true));
         // Its old misses are forgiven with it, so one new miss does not hide it.
         assert_eq!(replay("xxxxxxooooox").last(), Some(&false));
+    }
+
+    /// Some sites have never rendered more than a line or two. For them a thin
+    /// render is a normal answer: it brings a marked site back, and it pushes old
+    /// misses out of the window.
+    #[test]
+    fn a_site_that_is_always_thin_can_return_and_forgets_old_misses() {
+        assert_eq!(
+            replay("xxxttttt"),
+            [false, false, true, true, true, true, true, false]
+        );
+        assert!(!replay("xttttxttttxtttx").contains(&true));
+    }
+
+    /// A site hidden as unreachable is listed again by its correction. If that
+    /// did not publish, the change must be seen again the next night, or the site
+    /// would read as unchanged but undescribed, and stay hidden.
+    #[test]
+    fn a_correction_that_did_not_publish_is_seen_again() {
+        let f = TmpFile::new("recheck-put-back");
+        let mut s = RecheckSchedule::load(f.path());
+        s.seed_if_new("sub1", 100);
+        for (prev, again) in [
+            (None, ContentVerdict::Baseline),
+            (Some(print(1)), ContentVerdict::Changed),
+        ] {
+            s.record_undescribed("sub1", print(2), 100);
+            s.put_back("sub1", prev, prev.is_some());
+            assert_eq!(content_verdict(s.last_hash("sub1"), print(2)), again);
+            assert_eq!(s.described("sub1"), prev.is_some());
+        }
     }
 
     /// A schedule written before the check history existed keeps its fingerprint

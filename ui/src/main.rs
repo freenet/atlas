@@ -505,16 +505,20 @@ fn browsable<'a>(
     entries.filter(move |e| !is_unreachable(e) && passes_safe_search(e, safe))
 }
 
-/// Whether the crawler found this entry broken. It keeps checking hidden
-/// entries and lifts the mark once they work again.
+/// Whether the crawler found this site broken. It keeps checking hidden sites
+/// and lifts the mark once they work again.
+///
+/// Sites only: the crawler marks one after repeated misses, while a room gets the
+/// same mark from `atlasctl room-refresh` after a single failed read.
 ///
 /// Matches the one status that says so. Most entries have no `verified` at all,
 /// and an unknown status is no evidence that a site is down, so both stay shown.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn is_unreachable(e: &IndexEntry) -> bool {
-    e.verified
-        .as_ref()
-        .is_some_and(|v| v.status.as_str() == VerifyStatus::UNREACHABLE)
+    e.kind.as_str() == Kind::SITE
+        && e.verified
+            .as_ref()
+            .is_some_and(|v| v.status.as_str() == VerifyStatus::UNREACHABLE)
 }
 
 /// `localStorage` key holding the visitor's safe-search choice.
@@ -689,6 +693,17 @@ mod tests {
                 .collect();
             assert_eq!(shown, ["live", "changed", "unknown", "never verified"]);
         }
+    }
+
+    /// Rooms carry the same mark, but `atlasctl room-refresh` sets it after a
+    /// single failed read, so it does not show that a room is broken.
+    #[test]
+    fn an_unreachable_room_stays_shown() {
+        let room = IndexEntry {
+            kind: Kind::new("Room"),
+            ..verified("room", VerifyStatus::UNREACHABLE)
+        };
+        assert_eq!(browsable([room].iter(), false).count(), 1);
     }
 
     /// Hiding broken sites must not replace the safe-search filter.
