@@ -39,7 +39,7 @@ index address does not move.**
 | `ext.cv` | Owner-signed `configuration_version` the title was read at. A read at a lower version is ignored as stale. |
 | `ext.rv` | Room-descriptor schema version, `1`. |
 | `tags`, `class`, `featured` | Curator-asserted, as for any entry. Unclassified rooms are hidden by safe search. |
-| `verified` | When Atlas last read the room's signed state: `live` (read and valid) or `unreachable` (a read proved nothing; not a takedown). |
+| `verified` | When Atlas last read the room's signed state: `live` (read and valid) or `unreachable` (a read proved nothing; not a takedown). The Atlas site still lists such a room; it hides only `Site` entries marked `unreachable`, which takes repeated misses. |
 
 **Identity.** The room's identity is the owner key. It survives room-WASM
 re-keys because River derives the contract from the owner key plus the CURRENT
@@ -81,8 +81,8 @@ across up to 12 quarantine backoff cycles (about 170 days) before retiring to
 refusal cooldown, described below, for monitor-delisted rooms). A refresh also delists any room
 whose owner-signed configuration this reader cannot parse (fail closed), ignores
 a read older than any listing for that owner (equal is not stale), and on an
-unreadable room only marks the entry `unreachable`, and only once it has gone
-24 hours without a good read.
+unreadable room only marks the entry `unreachable`, and only once its last
+`live` stamp is over 24 hours old (an unchanged room is re-stamped weekly).
 
 **Limits of the privacy gate, stated plainly.**
 - **Freshness.** The gate proves the configuration was signed by the owner, not
