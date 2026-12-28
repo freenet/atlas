@@ -394,7 +394,8 @@ enum Cmd {
     },
     /// Re-read listed rooms and publish what changed: renames, a room going
     /// private or opting out (delisted), and `verified` renewals. A read that
-    /// proves nothing marks the entry unreachable and never delists it.
+    /// proves nothing never delists; a day of them, while most other rooms can be
+    /// read, marks the entry unreachable.
     RoomRefresh {
         /// One room (owner key). Omit to sweep every listed room.
         owner: Option<String>,

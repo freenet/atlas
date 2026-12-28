@@ -265,12 +265,54 @@ pub fn next_entry_with_promotion(
     }))
 }
 
-/// An entry verified live within this window is not marked unreachable by a
-/// single failed read, so one flaky or hostile node cannot make a sweep publish a
-/// signed update per room, and the next good read publish another.
+/// How long a room's reads must have been failing, without a good one in between,
+/// before its entry is marked unreachable. An entry verified live within this
+/// window is not marked either.
 pub const UNREACHABLE_GRACE_SECS: u64 = 24 * 3600;
 
-/// Mark an entry as not currently reachable, after a read that proved nothing.
+/// Failed reads in a row needed as well, so that a few reads far apart are not
+/// enough. The crawler sweeps hourly, so a room that is really gone passes this
+/// long before the grace period ends.
+pub const UNREACHABLE_READS: u32 = 6;
+
+/// A run of reads of one room that proved nothing. A good read ends it. A sweep
+/// that [`looks_like_outage`] neither extends nor ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailedReads {
+    pub reads: u32,
+    pub first_at: u64,
+}
+
+impl FailedReads {
+    /// The run `prev`, if there is one, with one more failure at `now`.
+    pub fn after_failure(prev: Option<Self>, now: u64) -> Self {
+        match prev {
+            Some(p) => Self {
+                reads: p.reads.saturating_add(1),
+                first_at: p.first_at,
+            },
+            None => Self {
+                reads: 1,
+                first_at: now,
+            },
+        }
+    }
+
+    /// Whether the run is long enough to mark the room unreachable.
+    pub fn proves_unreachable(&self, now: u64) -> bool {
+        self.reads >= UNREACHABLE_READS
+            && now.saturating_sub(self.first_at) >= UNREACHABLE_GRACE_SECS
+    }
+}
+
+/// Whether a sweep's failures say more about us (our node, our connection, or a
+/// room format this reader cannot parse) than about any one room: most of the
+/// reads failed, or all of them. So a sweep of a single room never counts.
+pub fn looks_like_outage(failed: usize, swept: usize) -> bool {
+    failed * 2 > swept
+}
+
+/// Mark an entry as not currently reachable, once [`FailedReads`] says so.
 /// `None` if it is already marked (repeated failures do not churn versions) or
 /// was verified live within [`UNREACHABLE_GRACE_SECS`].
 /// This is not a takedown: transient unreachability is normal on Freenet.

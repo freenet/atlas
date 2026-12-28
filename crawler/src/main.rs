@@ -4149,9 +4149,10 @@ fn run_once(
 // `--recheck`), run once a day by `atlas-recheck.timer`. It walks the LIVE index
 // (`atlasctl show --json`, never the pending queue), re-renders every
 // crawler-described site that is due, and compares a fingerprint of the fresh
-// text with the one recorded last time. Rendering costs no tokens; only a
-// fingerprint that DIFFERS from a recorded one leads to an LLM call, which then
-// corrects the published title/snippet or flags the entry for a curator.
+// text with the one recorded last time. Rendering costs no tokens. An LLM call,
+// which then corrects the published title/snippet or flags the entry for a
+// curator, needs a fingerprint that DIFFERS from a recorded one, or a hidden site
+// that works again and needs a new description (see `next_step`).
 //
 // The schedule itself (`RecheckSchedule`) is crawler-local bookkeeping, NEVER
 // published to the signed contract: every write to a signed entry costs a
@@ -4190,6 +4191,13 @@ const RECHECK_WINDOW: usize = 14;
 /// and go. FreeList never managed more than three. The same run also clears the
 /// misses before it, so a restored site is not hidden again by a single miss.
 const RECHECK_RESTORE_GOOD: usize = 5;
+
+/// Thin answers in a row before thin counts as how a site now looks, although it
+/// once had enough text to describe. Until then a thin render may be a loading
+/// shell that caught the page early. With the [`RECHECK_RESTORE_GOOD`] good checks
+/// a hidden site then still needs, the last of these among them, it takes two weeks
+/// of thin answers with no miss to be listed again.
+const RECHECK_THIN_SETTLED: u32 = 10;
 
 /// The `verified.status` value the sweep stamps on a resource it found gone.
 const UNREACHABLE_STATUS: &str = "unreachable";
@@ -5097,27 +5105,46 @@ fn recheck_update(
     Ok(())
 }
 
+/// How the published description relates to the recorded fingerprint. It decides
+/// how a hidden site that works again is listed: see [`next_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The description reflects it, or is taken to (a first sighting).
+    Described,
+    /// A change was consumed, but no correction for it is known to have been
+    /// published: the re-description failed, the publish failed, or the pass was
+    /// killed before it. A listed site is left as it is. A hidden one is described
+    /// again once it may be restored. Only if its text cannot be described (always
+    /// thin, or never the same twice) is it then listed as it was.
+    Pending,
+    /// The model refused this text, so the site stays hidden, if it is, until the
+    /// text changes or a curator acts.
+    Refused,
+}
+
 /// Per-subject re-verification bookkeeping: `next_check_due`,
 /// `current_interval_secs`, the LAST content fingerprint checked, when it was
-/// last checked, how many checks in a row found the resource unreachable, and how
-/// the recent checks went.
+/// last checked, how many checks in a row found the resource unreachable, how
+/// the recent checks went, and how many answers in a row were thin.
 #[derive(Clone)]
 struct RecheckEntry {
     next_check_due: u64,
     current_interval_secs: u64,
     last_content_hash: Option<ThinPrint>,
-    /// Whether the published description reflects `last_content_hash`: false
-    /// when a change was consumed without a correction landing (the model
-    /// refused the page, or the publish failed). Only a described, unchanged
-    /// site may be restored to `live`, which means "still describable as
-    /// listed".
-    described: bool,
+    /// Says nothing while `last_content_hash` is `None`: see
+    /// [`RecheckSchedule::standing`].
+    standing: Standing,
     last_checked_at: u64,
     consecutive_unreachable: u32,
     /// The last [`RECHECK_WINDOW`] checks that proved something, oldest first:
-    /// [`CHECK_MISS`] or [`CHECK_GOOD`]. Inconclusive checks, thin renders and
-    /// our own outages are left out.
+    /// [`CHECK_MISS`] or [`CHECK_GOOD`], and only the last
+    /// [`RECHECK_RESTORE_GOOD`] once those are all good. Inconclusive checks, our
+    /// own outages and thin renders are left out, except a thin render that
+    /// [`counts_as_good`].
     history: String,
+    /// Thin answers in a row. A miss or a fuller answer ends the run; a check that
+    /// proved nothing does not.
+    thin_run: u32,
 }
 
 const CHECK_MISS: char = 'x';
@@ -5148,6 +5175,30 @@ impl RecheckEntry {
     fn misses(&self) -> usize {
         self.history.matches(CHECK_MISS).count()
     }
+
+    /// `None` while no fingerprint is recorded.
+    fn standing(&self) -> Option<Standing> {
+        self.last_content_hash.map(|_| self.standing)
+    }
+
+    /// The site answered with `print`: note how the check went and decide what to
+    /// do. Whatever became of its content the site is not gone, so any run of
+    /// misses is broken.
+    fn answer(&mut self, print: ThinPrint, stamped: bool) -> Step {
+        self.consecutive_unreachable = 0;
+        let verdict = content_verdict(self.last_content_hash, print);
+        self.thin_run = if verdict == ContentVerdict::ThinRender {
+            self.thin_run.saturating_add(1)
+        } else {
+            0
+        };
+        let good = counts_as_good(self.last_content_hash, &verdict, self.thin_run);
+        if good {
+            self.push_check(CHECK_GOOD);
+        }
+        let may_restore = good && self.good_streak() >= RECHECK_RESTORE_GOOD;
+        next_step(verdict, self.standing(), stamped, may_restore)
+    }
 }
 
 /// The re-verification sweep's persisted schedule, keyed by `subject_id`.
@@ -5164,46 +5215,47 @@ struct RecheckSchedule {
 }
 
 /// The `last_content_hash` column: `-` when absent, else
-/// `<tag><visible>:<hash>`, the tag also saying whether it is described.
+/// `<tag><visible>:<hash>`, the tag also saying how the description stands.
 /// Mirrors `ThinStreak::encode`'s reasoning: one column rather than two, so a
 /// future change to what is fingerprinted does not shift every column after it.
-fn encode_recheck_hash(h: Option<ThinPrint>, described: bool) -> String {
+fn encode_recheck_hash(h: Option<ThinPrint>, standing: Standing) -> String {
     match h {
         None => "-".to_string(),
-        Some(p) => format!(
-            "{}{}:{}",
-            if described {
-                RECHECK_PRINT_TAG
-            } else {
-                RECHECK_PRINT_TAG_UNDESCRIBED
-            },
-            p.visible,
-            p.hash
-        ),
+        Some(p) => format!("{}{}:{}", standing.tag(), p.visible, p.hash),
     }
 }
 
-/// Marks a fingerprint taken the current way (`content_print`: the first
-/// `LLM_TEXT_CHARS` of the text). An untagged value was taken over the whole
-/// text and can never match a current one, so it reads as absent: a free
-/// re-baseline, rather than a paid "change" for every long site.
-const RECHECK_PRINT_TAG: &str = "p2:";
-/// The same, for a fingerprint the published description does not reflect.
-const RECHECK_PRINT_TAG_UNDESCRIBED: &str = "p2u:";
+impl Standing {
+    const ALL: [Standing; 3] = [Standing::Described, Standing::Pending, Standing::Refused];
+
+    /// Marks a fingerprint taken the current way (`content_print`: the first
+    /// `LLM_TEXT_CHARS` of the text). An untagged value was taken over the whole
+    /// text and can never match a current one, so it reads as absent: a free
+    /// re-baseline, rather than a paid "change" for every long site.
+    ///
+    /// `p2u:` once marked every change consumed without a correction, refused or
+    /// not. Those lines read as refused, which keeps a refused site hidden.
+    fn tag(self) -> &'static str {
+        match self {
+            Standing::Described => "p2:",
+            Standing::Pending => "p2w:",
+            Standing::Refused => "p2u:",
+        }
+    }
+}
 
 /// Parse the hash column. Anything unrecognised reads as ABSENT — a corrupt
 /// value here only costs one extra reclassification on the next differing
 /// check, never a wrong decision, so failing open is the safe direction
 /// (mirrors `ThinStreak::decode`'s own reasoning).
-fn decode_recheck_hash(s: &str) -> Option<(ThinPrint, bool)> {
-    let (s, described) = match s.strip_prefix(RECHECK_PRINT_TAG) {
-        Some(rest) => (rest, true),
-        None => (s.strip_prefix(RECHECK_PRINT_TAG_UNDESCRIBED)?, false),
-    };
+fn decode_recheck_hash(s: &str) -> Option<(ThinPrint, Standing)> {
+    let (standing, s) = Standing::ALL
+        .into_iter()
+        .find_map(|st| Some((st, s.strip_prefix(st.tag())?)))?;
     let mut f = s.splitn(2, ':');
     let visible: usize = f.next()?.parse().ok()?;
     let hash: u64 = f.next()?.parse().ok()?;
-    Some((ThinPrint { visible, hash }, described))
+    Some((ThinPrint { visible, hash }, standing))
 }
 
 impl RecheckSchedule {
@@ -5216,7 +5268,7 @@ impl RecheckSchedule {
         let mut entries = HashMap::new();
         if let Ok(body) = fs::read_to_string(path) {
             for line in body.lines() {
-                let mut f = line.splitn(7, '\t');
+                let mut f = line.splitn(8, '\t');
                 let (
                     Some(subject),
                     Some(due),
@@ -5258,6 +5310,10 @@ impl RecheckSchedule {
                     }
                     Some(_) => continue,
                 };
+                // Nor did files written before thin answers were counted say so.
+                let Ok(thin_run) = f.next().map_or(Ok(0), str::parse::<u32>) else {
+                    continue;
+                };
                 let decoded = decode_recheck_hash(hash);
                 entries.insert(
                     subject.to_string(),
@@ -5269,10 +5325,11 @@ impl RecheckSchedule {
                             .min(last_checked_at.saturating_add(RECHECK_INTERVAL_SECS)),
                         current_interval_secs,
                         last_content_hash: decoded.map(|(p, _)| p),
-                        described: decoded.is_some_and(|(_, d)| d),
+                        standing: decoded.map_or(Standing::Pending, |(_, st)| st),
                         last_checked_at,
                         consecutive_unreachable,
                         history,
+                        thin_run,
                     },
                 );
             }
@@ -5296,13 +5353,14 @@ impl RecheckSchedule {
             .iter()
             .map(|(subject, e)| {
                 format!(
-                    "{subject}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{subject}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     e.next_check_due,
                     e.current_interval_secs,
-                    encode_recheck_hash(e.last_content_hash, e.described),
+                    encode_recheck_hash(e.last_content_hash, e.standing),
                     e.last_checked_at,
                     e.consecutive_unreachable,
-                    e.history
+                    e.history,
+                    e.thin_run
                 )
             })
             .collect();
@@ -5347,10 +5405,11 @@ impl RecheckSchedule {
                 next_check_due: now,
                 current_interval_secs: RECHECK_INTERVAL_SECS,
                 last_content_hash: None,
-                described: false,
+                standing: Standing::Pending,
                 last_checked_at: now,
                 consecutive_unreachable: 0,
                 history: String::new(),
+                thin_run: 0,
             },
         );
         self.dirty = true;
@@ -5367,44 +5426,31 @@ impl RecheckSchedule {
         self.entries.get(subject).map_or(0, |e| e.next_check_due)
     }
 
+    #[cfg(test)]
     fn last_hash(&self, subject: &str) -> Option<ThinPrint> {
         self.entries.get(subject).and_then(|e| e.last_content_hash)
     }
 
-    /// A successful check: record `hash` as the content now published (it is
-    /// unchanged, a first baseline, or a change that was just acted on), make
-    /// the subject due again tomorrow, and clear the unreachable streak. A
-    /// SUCCESSFUL fetch proves the resource is reachable regardless of any
-    /// earlier misses.
-    fn record_checked(&mut self, subject: &str, hash: ThinPrint, now: u64) {
-        self.record(subject, hash, true, now);
+    /// How the published description stands to the recorded fingerprint, if there
+    /// is one.
+    fn standing(&self, subject: &str) -> Option<Standing> {
+        self.entries.get(subject).and_then(RecheckEntry::standing)
     }
 
-    /// A change consumed WITHOUT a correction landing: recorded so it is not
-    /// paid for again, but marked so the published description is not taken
-    /// to reflect it.
-    fn record_undescribed(&mut self, subject: &str, hash: ThinPrint, now: u64) {
-        self.record(subject, hash, false, now);
+    /// See [`RecheckEntry::answer`]. `None` for a subject never seeded, which the
+    /// pass has no reason to ask about.
+    fn answer(&mut self, subject: &str, print: ThinPrint, stamped: bool) -> Option<Step> {
+        let step = self.entries.get_mut(subject)?.answer(print, stamped);
+        self.dirty = true;
+        Some(step)
     }
 
-    /// Undo a recorded change, so the next check sees it again.
-    fn put_back(&mut self, subject: &str, hash: Option<ThinPrint>, described: bool) {
-        if let Some(e) = self.entries.get_mut(subject) {
-            e.last_content_hash = hash;
-            e.described = described;
-            self.dirty = true;
-        }
-    }
-
-    /// Whether the published description reflects the recorded fingerprint.
-    fn described(&self, subject: &str) -> bool {
-        self.entries.get(subject).is_some_and(|e| e.described)
-    }
-
-    fn record(&mut self, subject: &str, hash: ThinPrint, described: bool, now: u64) {
+    /// Record `hash` as the content last seen and `standing` as what became of it,
+    /// so it is not paid for again, and make the subject due again tomorrow.
+    fn record(&mut self, subject: &str, hash: ThinPrint, standing: Standing, now: u64) {
         if let Some(e) = self.entries.get_mut(subject) {
             e.last_content_hash = Some(hash);
-            e.described = described;
+            e.standing = standing;
             e.consecutive_unreachable = 0;
             e.current_interval_secs = RECHECK_INTERVAL_SECS;
             e.next_check_due = now.saturating_add(RECHECK_INTERVAL_SECS);
@@ -5424,33 +5470,9 @@ impl RecheckSchedule {
         }
     }
 
-    /// The site answered: whatever became of its content, it is not gone, so
-    /// any run of misses is broken.
-    fn answered(&mut self, subject: &str) {
-        if let Some(e) = self.entries.get_mut(subject) {
-            if e.consecutive_unreachable != 0 {
-                e.consecutive_unreachable = 0;
-                self.dirty = true;
-            }
-        }
-    }
-
-    /// The site answered as it should: see [`counts_as_good`].
-    fn record_good(&mut self, subject: &str) {
-        if let Some(e) = self.entries.get_mut(subject) {
-            e.push_check(CHECK_GOOD);
-            self.dirty = true;
-        }
-    }
-
     /// Good checks in a row, counted up to `RECHECK_RESTORE_GOOD`.
     fn good_streak(&self, subject: &str) -> usize {
         self.entries.get(subject).map_or(0, |e| e.good_streak())
-    }
-
-    /// Whether a stamped site has been good for long enough to be listed again.
-    fn may_restore(&self, subject: &str) -> bool {
-        self.good_streak(subject) >= RECHECK_RESTORE_GOOD
     }
 
     /// Record a miss. Returns true if the site should now be stamped: this is the
@@ -5461,6 +5483,7 @@ impl RecheckSchedule {
             return false;
         };
         e.consecutive_unreachable = e.consecutive_unreachable.saturating_add(1);
+        e.thin_run = 0;
         e.push_check(CHECK_MISS);
         e.last_checked_at = now;
         self.dirty = true;
@@ -5518,16 +5541,17 @@ fn content_print(body: &str) -> ThinPrint {
 /// What a fresh fingerprint means against the one recorded last time.
 #[derive(Debug, PartialEq, Eq)]
 enum ContentVerdict {
-    /// Nothing recorded yet: record this one, and call no model.
+    /// Nothing recorded yet. For a listed site: record this one, and call no model.
     Baseline,
     Unchanged,
     /// A render too thin to describe that does not exactly match the recorded
-    /// fingerprint (or there is none). So `Changed` is always describable. Far more often a render that caught the page
-    /// before its content arrived than a site that emptied itself, and
-    /// recording it would make the next good render a paid "change". Record
-    /// nothing.
+    /// fingerprint (or there is none). So `Changed` is always describable. Far more
+    /// often a render that caught the page before its content arrived than a site
+    /// that emptied itself, and recording its fingerprint would make the next good
+    /// render a paid "change". Only counted: see [`counts_as_good`].
     ThinRender,
-    /// The only verdict that may spend tokens.
+    /// The only verdict that spends tokens on a listed site. For a hidden one see
+    /// [`next_step`].
     Changed,
 }
 
@@ -5535,8 +5559,8 @@ enum ContentVerdict {
 /// always thin is never compared; it shows only as an inconclusive count (#97).
 ///
 /// A first sighting is a baseline, not a change. There is nothing to compare
-/// against, so the description published when the site was indexed is taken as
-/// current. Treating it as a change would re-describe the whole index the day
+/// against, so for a listed site the description published when it was indexed is
+/// taken as current (a hidden one is described afresh: see [`next_step`]). Treating it as a change would re-describe the whole index the day
 /// the sweep is first enabled, every site again whenever the schedule file is
 /// lost, and every new entry the day after it was described.
 fn content_verdict(prev: Option<ThinPrint>, fresh: ThinPrint) -> ContentVerdict {
@@ -5549,11 +5573,80 @@ fn content_verdict(prev: Option<ThinPrint>, fresh: ThinPrint) -> ContentVerdict 
 }
 
 /// Whether an answer counts as a good check. A thin render may be a loading
-/// shell or an error page, so it does not, unless the site has never shown more
-/// (no fingerprint is ever recorded for one): then thin is how it looks when it
-/// works, and nothing else could bring it back once it is marked unreachable.
-fn counts_as_good(prev: Option<ThinPrint>, verdict: &ContentVerdict) -> bool {
-    *verdict != ContentVerdict::ThinRender || prev.is_none()
+/// shell or an error page, so it does not, unless thin is how the site looks when
+/// it works: it has never shown more (no fingerprint is ever recorded for such a
+/// site), or this is at least the [`RECHECK_THIN_SETTLED`]th thin answer in a row.
+/// Nothing else could bring either back once it is marked unreachable.
+fn counts_as_good(prev: Option<ThinPrint>, verdict: &ContentVerdict, thin_run: u32) -> bool {
+    *verdict != ContentVerdict::ThinRender || prev.is_none() || thin_run >= RECHECK_THIN_SETTLED
+}
+
+/// What the pass does about a site that answered. `restore` lists a hidden site
+/// again as it was, without a new description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Record the first fingerprint, and call no model.
+    Baseline,
+    /// The text is the one recorded.
+    Unchanged { restore: bool },
+    /// Too thin to compare or describe.
+    Thin { restore: bool },
+    /// Hidden, with a change to describe, but not good for long enough yet.
+    Wait,
+    /// Confirm the text with a second render, then describe it.
+    Describe,
+}
+
+/// Decide what to do about a site that answered, given how the recorded
+/// fingerprint stands (`None` without one), whether the site is `stamped`
+/// unreachable, and whether it has been good for long enough to be listed again
+/// (`may_restore`, see [`RECHECK_RESTORE_GOOD`]).
+///
+/// The stamp is lifted from unchanged content the published description reflects,
+/// from a site whose normal look is too thin to describe, and by a correction
+/// (which writes `live` itself). A text the model refused keeps it.
+fn next_step(
+    verdict: ContentVerdict,
+    standing: Option<Standing>,
+    stamped: bool,
+    may_restore: bool,
+) -> Step {
+    let restorable = stamped && may_restore;
+    match verdict {
+        // A first sighting is taken as described: the published text is all there
+        // is to go on. Not so for a hidden site, which may have changed while it
+        // was down (or the schedule was lost while it was): that one is described
+        // afresh, and the correction is what lifts its stamp.
+        ContentVerdict::Baseline if !stamped => Step::Baseline,
+        // The correction it never got is what should list this one again.
+        ContentVerdict::Unchanged if restorable && standing == Some(Standing::Pending) => {
+            Step::Describe
+        }
+        ContentVerdict::Unchanged => Step::Unchanged {
+            restore: restorable && standing == Some(Standing::Described),
+        },
+        ContentVerdict::ThinRender => Step::Thin {
+            restore: restorable && standing != Some(Standing::Refused),
+        },
+        // Publishing a correction lifts the stamp, so it waits too.
+        ContentVerdict::Baseline | ContentVerdict::Changed if stamped && !may_restore => Step::Wait,
+        ContentVerdict::Baseline | ContentVerdict::Changed => Step::Describe,
+    }
+}
+
+/// Whether to list a hidden site again as it was, when it was due to be described
+/// ([`Step::Describe`], so it has been good for long enough) but its second render
+/// did not match the first. A page whose text differs on every render never
+/// matches, so waiting for that would hide a working site for good. `second` is
+/// that render, which must be real content too.
+fn restore_unconfirmed(
+    stamped: bool,
+    standing: Option<Standing>,
+    second: Option<ThinPrint>,
+) -> bool {
+    stamped
+        && standing != Some(Standing::Refused)
+        && second.is_some_and(|p| p.visible >= MIN_DESCRIBABLE_CHARS)
 }
 
 /// The recheckable entries this pass checks, longest-waiting first, at most
@@ -5611,7 +5704,8 @@ fn outage_group(locator: &str) -> &str {
 /// thin-content retirement, and acts on what it finds — see the outcome
 /// branches inline below for the specific rule each one follows.
 ///
-/// Tokens are spent ONLY when a fingerprint differs from one already recorded.
+/// Tokens are spent ONLY when a fingerprint differs from one already recorded, or
+/// to list a hidden site again that needs a new description (see [`next_step`]).
 /// A first sighting records a baseline and stops; a fetch that could not see
 /// the real site (the renderer failed and the static fallback answered, or an
 /// app walk was cut short) is inconclusive and records nothing, because its
@@ -5641,9 +5735,7 @@ fn run_recheck_pass(
         schedule.seed_if_new(id, now);
     }
 
-    let key = std::env::var("OPENAI_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty());
+    let key = openai_api_key();
     if key.is_none() {
         eprintln!(
             "recheck: OPENAI_API_KEY not set — unchanged content is still detected \
@@ -5784,33 +5876,18 @@ fn run_recheck_pass(
                 continue;
             }
         }
-        // It answered: a success for the outage gate, whatever the content, and
-        // the end of any run of misses.
+        // It answered: a success for the outage gate, whatever the content.
         groups.entry(outage_group(&e.locator)).or_default().1 += 1;
-        schedule.answered(&e.subject_id);
         checked += 1;
-        // `live` means "fetched, and still describable as listed", not merely
-        // reachable. So an "unreachable" stamp is lifted only where that is
-        // true: unchanged content the published description reflects, or a
-        // correction (which writes `live` itself). A site that came back
-        // changed, or whose change could not be described, keeps its stamp.
-        //
-        // Atlas hides stamped sites, so one good check is not enough either: see
-        // `RECHECK_RESTORE_GOOD`.
         let stamped = e.verified_status.as_deref() == Some(UNREACHABLE_STATUS);
         // Same widened view `index_page` classifies from, so a re-checked
         // resource is judged by the identical rule a freshly-discovered one is.
         let body = page.text_for_classification();
         let print = content_print(&body);
-        let visible = print.visible;
-        let prev = schedule.last_hash(&e.subject_id);
-        let prev_described = schedule.described(&e.subject_id);
-        let verdict = content_verdict(prev, print);
-        let good = counts_as_good(prev, &verdict);
-        if good {
-            schedule.record_good(&e.subject_id);
-        }
-        let may_restore = good && schedule.may_restore(&e.subject_id);
+        // Always `Some`: every recheckable live entry was seeded above.
+        let Some(step) = schedule.answer(&e.subject_id, print, stamped) else {
+            continue;
+        };
         if stamped {
             eprintln!(
                 "  recheck: {} is marked unreachable and answered: {} good checks in a \
@@ -5819,60 +5896,49 @@ fn run_recheck_pass(
                 schedule.good_streak(&e.subject_id)
             );
         }
-        match verdict {
-            // A first sighting is taken as described: the published text is all
-            // there is to go on. Not so for a site stamped unreachable, which may
-            // have changed while it was down (or the schedule was lost while it
-            // was): that one is described afresh below, once, and the
-            // correction is what lifts its stamp.
-            ContentVerdict::Baseline if !stamped => {
+        let mut restore_as_listed =
+            || match recheck_update(cli, &e.subject_id, e.version, "live", None) {
+                Ok(()) => restored += 1,
+                Err(err) => eprintln!(
+                    "  recheck: {} answered but could not be restored to live ({err:#})",
+                    e.subject_id
+                ),
+            };
+        match step {
+            Step::Baseline => {
                 baselined += 1;
-                schedule.record_checked(&e.subject_id, print, now);
+                schedule.record(&e.subject_id, print, Standing::Described, now);
                 continue;
             }
-            ContentVerdict::Unchanged => {
+            Step::Unchanged { restore } => {
                 unchanged += 1;
-                let described = schedule.described(&e.subject_id);
-                schedule.record(&e.subject_id, print, described, now);
-                if stamped && described && may_restore {
-                    match recheck_update(cli, &e.subject_id, e.version, "live", None) {
-                        Ok(()) => restored += 1,
-                        Err(err) => eprintln!(
-                            "  recheck: {} answered unchanged but could not be restored \
-                             to live ({err:#})",
-                            e.subject_id
-                        ),
-                    }
+                schedule.reschedule(&e.subject_id, now);
+                if restore {
+                    restore_as_listed();
                 }
                 continue;
             }
-            ContentVerdict::ThinRender => {
+            Step::Thin { restore } => {
                 eprintln!(
-                    "  recheck: {} rendered thin ({visible} chars) with no thin \
-                     fingerprint to match — treating as a bad render, nothing recorded",
-                    e.subject_id
+                    "  recheck: {} rendered thin ({} chars) with no thin fingerprint to \
+                     match — nothing to compare or describe",
+                    e.subject_id, print.visible
                 );
-                if stamped && may_restore {
-                    match recheck_update(cli, &e.subject_id, e.version, "live", None) {
-                        Ok(()) => restored += 1,
-                        Err(err) => eprintln!(
-                            "  recheck: {} answered but could not be restored to live ({err:#})",
-                            e.subject_id
-                        ),
-                    }
+                if restore {
+                    restore_as_listed();
                 }
                 schedule.reschedule(&e.subject_id, now);
                 inconclusive += 1;
                 continue;
             }
-            ContentVerdict::Baseline | ContentVerdict::Changed => {}
-        }
-        // Publishing a correction lifts the stamp, so it waits too. The change
-        // stays pending: no fingerprint is recorded and no model is called.
-        if stamped && !may_restore {
-            schedule.reschedule(&e.subject_id, now);
-            inconclusive += 1;
-            continue;
+            // The change stays pending: no fingerprint is recorded and no model
+            // is called.
+            Step::Wait => {
+                schedule.reschedule(&e.subject_id, now);
+                inconclusive += 1;
+                continue;
+            }
+            Step::Describe => {}
         }
         // No key, or no budget: the fingerprint is NOT recorded, so the change
         // is still pending and the next pass sees it again. Rescheduled all the
@@ -5900,19 +5966,8 @@ fn run_recheck_pass(
             .filter(|p| fetch_inconclusive(p).is_none())
             .map(|p| content_print(&p.text_for_classification()));
         if confirmed != Some(print) {
-            // A page whose text differs on every render never confirms, so waiting
-            // for that would hide a working site for good. Once it has been good
-            // for long enough, and this second render is real content too, it is
-            // listed again as it was, like any such page that was never stamped.
-            let answered_twice = confirmed.is_some_and(|p| p.visible >= MIN_DESCRIBABLE_CHARS);
-            if stamped && may_restore && schedule.described(&e.subject_id) && answered_twice {
-                match recheck_update(cli, &e.subject_id, e.version, "live", None) {
-                    Ok(()) => restored += 1,
-                    Err(err) => eprintln!(
-                        "  recheck: {} answered but could not be restored to live ({err:#})",
-                        e.subject_id
-                    ),
-                }
+            if restore_unconfirmed(stamped, schedule.standing(&e.subject_id), confirmed) {
+                restore_as_listed();
             }
             eprintln!(
                 "  recheck: {} inconclusive (changed, but a second render did not \
@@ -5942,13 +5997,14 @@ fn run_recheck_pass(
             DESCRIBE_SYSTEM_PROMPT,
         );
         budget.settle(usage.map(|u| prices.cost(&u)));
-        // From here on, an outcome that would repeat on the same text records
-        // the fingerprint: a refused request, unparseable output, a rejected
-        // update. Leaving the subject "changed" would buy it again every day;
-        // what was lost goes to the decision log for a curator instead. Any
-        // other failure leaves the change pending (see
-        // `classify_llm_failure`), so a rename seen on a bad day, or
-        // while the key is broken, is not lost.
+        // From here on, an outcome of this text records the fingerprint: a
+        // refusal, output that did not parse, a rejected update. Leaving the
+        // subject "changed" would buy it again every day; what was lost goes to
+        // the decision log for a curator instead. Unless it was refused it is
+        // recorded as `Standing::Pending`, so a hidden site is described again the
+        // next night. Any other failure records nothing (see
+        // `classify_llm_failure`), so a rename seen on a bad day, or while the key
+        // is broken, is not lost.
         let desc = match desc_result {
             Ok(d) => {
                 model_answered = true;
@@ -5961,6 +6017,11 @@ fn run_recheck_pass(
                     e.subject_id
                 );
                 let class = classify_llm_failure(&err);
+                let standing = if class == LlmFailure::Refused {
+                    Standing::Refused
+                } else {
+                    Standing::Pending
+                };
                 if class == LlmFailure::Ours {
                     llm_unavailable = true;
                     schedule.reschedule(&e.subject_id, now);
@@ -5976,7 +6037,7 @@ fn run_recheck_pass(
                         llm_unavailable = true;
                     }
                 } else {
-                    schedule.record_undescribed(&e.subject_id, print, now);
+                    schedule.record(&e.subject_id, print, standing, now);
                     schedule.save();
                     if decisions.record(
                         &e.locator,
@@ -5995,16 +6056,15 @@ fn run_recheck_pass(
             Some(Admission::Admit) | None => {
                 // Persisted BEFORE the publish: a pass killed after the write
                 // would otherwise see the old fingerprint next time, and pay and
-                // publish the same change again. Undescribed until the publish
-                // lands, so a kill in between cannot later lift a stamp.
-                schedule.record_undescribed(&e.subject_id, print, now);
+                // publish the same change again. Pending until the publish lands,
+                // so if it does not, or the pass is killed in between, a listed
+                // site keeps its old description until it next changes, and a
+                // hidden one is described again the next night.
+                schedule.record(&e.subject_id, print, Standing::Pending, now);
                 schedule.save();
-                // Known window: killed between this save and the publish, the
-                // change is consumed unpublished. Publishing first instead
-                // would pay for it twice; this order never does.
                 match recheck_update(cli, &e.subject_id, e.version, "live", Some(&desc)) {
                     Ok(()) => {
-                        schedule.record_checked(&e.subject_id, print, now);
+                        schedule.record(&e.subject_id, print, Standing::Described, now);
                         schedule.save();
                         corrected += 1;
                         if stamped {
@@ -6017,13 +6077,6 @@ fn run_recheck_pass(
                              flagging for review",
                             e.subject_id
                         );
-                        // The correction is what lists a stamped site again, so
-                        // for one of those it is worth paying for once more
-                        // tomorrow. Any other site is listed either way.
-                        if stamped {
-                            schedule.put_back(&e.subject_id, prev, prev_described);
-                            schedule.save();
-                        }
                         if decisions.record(
                             &e.locator,
                             Outcome::FlaggedOnRecheck,
@@ -6054,7 +6107,7 @@ fn run_recheck_pass(
                 // The model call is paid for, so the fingerprint is
                 // recorded even if the flag could not be: otherwise the
                 // same text is bought again tomorrow.
-                schedule.record_undescribed(&e.subject_id, print, now);
+                schedule.record(&e.subject_id, print, Standing::Refused, now);
                 schedule.save();
                 if decisions.record(
                     &e.locator,
@@ -6107,7 +6160,7 @@ fn run_recheck_pass(
     // the text; otherwise it stays pending for a day the model answers.
     if model_answered {
         for (e, print, err) in unsure {
-            schedule.record_undescribed(&e.subject_id, print, now);
+            schedule.record(&e.subject_id, print, Standing::Pending, now);
             if decisions.record(
                 &e.locator,
                 Outcome::FlaggedOnRecheck,
@@ -7055,12 +7108,42 @@ impl std::fmt::Display for OpenAiStatus {
 
 impl std::error::Error for OpenAiStatus {}
 
+/// OpenAI answered, but the model declined to describe the text or its reply was
+/// cut off by the content filter.
+#[derive(Debug)]
+struct ModelRefusal(String);
+
+impl std::fmt::Display for ModelRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the model refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for ModelRefusal {}
+
+/// Whether a successful reply is a refusal to describe the text.
+fn model_refusal(reply: &serde_json::Value) -> Option<ModelRefusal> {
+    let choice = &reply["choices"][0];
+    if let Some(why) = choice["message"]["refusal"]
+        .as_str()
+        .filter(|w| !w.is_empty())
+    {
+        return Some(ModelRefusal(trim_len(&collapse_ws(why), 200)));
+    }
+    (choice["finish_reason"].as_str() == Some("content_filter"))
+        .then(|| ModelRefusal("content filter".into()))
+}
+
 /// What a failed description says about whether the change may be consumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LlmFailure {
-    /// About the page TEXT, so the same text would fail the same way: OpenAI
-    /// refused the input itself (400/422 with a code in `TEXT_ERROR_CODES`), or
-    /// answered and its output did not parse. The change is consumed.
+    /// The model would not judge this text: OpenAI rejected it on policy grounds
+    /// (400/422 with a code in `REFUSAL_ERROR_CODES`), or the reply was a refusal.
+    /// The change is consumed, and a hidden site stays hidden.
+    Refused,
+    /// Otherwise about the page or this one reply: the text was too long (400/422
+    /// with a code in `TEXT_ERROR_CODES`), or the output did not parse. The change
+    /// is consumed, but a hidden site is described again the next night.
     AboutText,
     /// A 400/422 whose code is in neither `TEXT_ERROR_CODES` nor
     /// `SETUP_ERROR_CODES`, or that has none. It may be the page or our own
@@ -7091,12 +7174,18 @@ fn classify_llm_failure(e: &anyhow::Error) -> LlmFailure {
             .ok()
             .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
         return match code.as_deref() {
+            Some(c) if REFUSAL_ERROR_CODES.contains(&c) => LlmFailure::Refused,
             Some(c) if TEXT_ERROR_CODES.contains(&c) => LlmFailure::AboutText,
             Some(c) if SETUP_ERROR_CODES.contains(&c) => LlmFailure::Ours,
             _ => LlmFailure::Unsure,
         };
     }
     if e.chain()
+        .any(|c| c.downcast_ref::<ModelRefusal>().is_some())
+    {
+        LlmFailure::Refused
+    } else if e
+        .chain()
         .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
     {
         LlmFailure::Ours
@@ -7105,15 +7194,12 @@ fn classify_llm_failure(e: &anyhow::Error) -> LlmFailure {
     }
 }
 
-/// OpenAI error codes that are about the request's TEXT, so the same page would
-/// be refused the same way tomorrow. Any other code, or none, is
-/// `LlmFailure::Unsure`.
-const TEXT_ERROR_CODES: &[&str] = &[
-    "content_policy_violation",
-    "context_length_exceeded",
-    "string_above_max_length",
-    "invalid_prompt",
-];
+/// OpenAI error codes that reject the request's TEXT on policy grounds.
+const REFUSAL_ERROR_CODES: &[&str] = &["content_policy_violation", "invalid_prompt"];
+
+/// OpenAI error codes that are otherwise about the request's TEXT. A code in none
+/// of these lists, or no code, is `LlmFailure::Unsure`.
+const TEXT_ERROR_CODES: &[&str] = &["context_length_exceeded", "string_above_max_length"];
 
 /// OpenAI error codes about OUR setup or spend, if one arrives with a 400/422:
 /// `Ours`, never `Unsure`. This matters most for a limit reached partway
@@ -9224,6 +9310,9 @@ fn describe_llm(
             body: json.to_string(),
         }
         .into());
+    }
+    if let Some(refusal) = model_refusal(&json) {
+        return Err(refusal.into());
     }
     let content = json["choices"][0]["message"]["content"]
         .as_str()
@@ -13382,6 +13471,10 @@ mod tests {
         ThinPrint { visible: 300, hash }
     }
 
+    fn thin_print(hash: u64) -> ThinPrint {
+        ThinPrint { visible: 20, hash }
+    }
+
     /// The token rule the sweep exists to keep: only a fingerprint that differs
     /// from a RECORDED one may reach the model. A first sighting is a baseline.
     #[test]
@@ -13411,9 +13504,8 @@ mod tests {
         );
     }
 
-    /// The pass must screen the fetch and ask `content_verdict` before the
-    /// model, and only `Changed` may fall through to it. A source scan, because
-    /// the pass needs a node; the rules themselves are unit-tested above.
+    /// The order of the pass's gates, which `RecheckWorld` below cannot see. What
+    /// it does about a site that answered is `next_step`, tested directly.
     #[test]
     fn the_recheck_pass_calls_the_model_only_after_a_changed_verdict() {
         let src = include_str!("main.rs");
@@ -13425,22 +13517,10 @@ mod tests {
         assert!(!pass.contains("get_page_enumerating("));
         let at = |needle: &str| pass.find(needle).unwrap_or_else(|| panic!("{needle}"));
         let gate = at("fetch_inconclusive(&page)");
-        let verdict = at("content_verdict(");
+        let verdict = at("schedule.answer(");
         let model = at("describe_llm(");
         assert!(gate < verdict && verdict < model);
         assert_eq!(pass.matches("describe_llm(").count(), 1);
-        // Every arm but `Changed` (and a stamped site's baseline) leaves the
-        // iteration.
-        let arms = &pass[verdict..at("ContentVerdict::Baseline | ContentVerdict::Changed => {}")];
-        for arm in [
-            "ContentVerdict::Baseline if !stamped => {",
-            "ContentVerdict::Unchanged => {",
-            "ContentVerdict::ThinRender => {",
-        ] {
-            let body = &arms[arms.find(arm).expect(arm)..];
-            let body = &body[..body.find("\n            }").unwrap()];
-            assert!(body.contains("continue;"), "{arm} must not reach the model");
-        }
         // Confirmed by a second render, and metered, before the model; a
         // failed call consumes the change only when the failure would repeat.
         // Headroom checked before the confirming render; the reservation taken
@@ -13463,31 +13543,6 @@ mod tests {
         assert_eq!(pass.matches("schedule.record_unreachable(").count(), 1);
         assert_eq!(pass.matches("UNREACHABLE_STATUS, None)").count(), 1);
         assert!(pass.contains("&& e.verified_status.as_deref() != Some(UNREACHABLE_STATUS)"));
-        // Every outcome of the model call that would repeat records the
-        // fingerprint: admitted (undescribed until it publishes, then
-        // described), a failure about the text (now or after the pass) and a
-        // refusal (undescribed).
-        assert_eq!(pass[model..].matches("schedule.record_checked(").count(), 1);
-        assert_eq!(
-            pass[model..]
-                .matches("schedule.record_undescribed(")
-                .count(),
-            4
-        );
-        // Only a described site that has been good for long enough loses its
-        // stamp, and until then no model call is spent on it.
-        assert!(pass.contains("if stamped && described && may_restore {"));
-        assert!(pass.contains("if stamped && may_restore && schedule.described(&e.subject_id)"));
-        assert!(verdict < at("if stamped && !may_restore {"));
-        assert!(at("if stamped && !may_restore {") < at("budget.would_take("));
-        assert_eq!(pass.matches("e.version, \"live\",").count(), 4);
-        // What counts as a good check is decided in one place, before anything
-        // asks whether the site may be restored.
-        assert_eq!(pass.matches("schedule.record_good(").count(), 1);
-        assert!(at("counts_as_good(") < at("schedule.record_good("));
-        assert!(at("schedule.record_good(") < at("schedule.may_restore("));
-        // A correction that did not publish leaves a hidden site's change pending.
-        assert!(at("Some(&desc)") < at("schedule.put_back("));
     }
 
     fn page(rendered: bool, truncated: bool, extra: usize) -> Page {
@@ -13568,7 +13623,7 @@ mod tests {
         // Worst case: checked an hour late, next firing on time.
         let next_firing = now + 23 * 3600;
         s.seed_if_new("sub1", now);
-        s.record_checked("sub1", print(1), now);
+        s.record("sub1", print(1), Standing::Described, now);
         assert!(!s.is_due("sub1", now), "not due again the same pass");
         assert!(s.is_due("sub1", next_firing));
         s.record_unreachable("sub1", now);
@@ -13601,7 +13656,7 @@ mod tests {
         assert!(s.is_due("sub1", now));
         assert_eq!(s.last_hash("sub1"), None);
         // Seeding again must be a no-op — it must not reset an existing schedule.
-        s.record_checked("sub1", print(7), now);
+        s.record("sub1", print(7), Standing::Described, now);
         s.seed_if_new("sub1", now);
         assert_eq!(s.last_hash("sub1"), Some(print(7)));
         assert!(
@@ -13722,14 +13777,27 @@ mod tests {
             }
             .into()
         };
-        assert_eq!(
-            classify_llm_failure(&coded(400, "content_policy_violation")),
-            AboutText
-        );
-        assert_eq!(
-            classify_llm_failure(&coded(400, "context_length_exceeded")),
-            AboutText
-        );
+        for code in REFUSAL_ERROR_CODES {
+            assert_eq!(classify_llm_failure(&coded(400, code)), Refused, "{code}");
+        }
+        let refusal =
+            |choice: serde_json::Value| model_refusal(&serde_json::json!({ "choices": [choice] }));
+        for refused in [
+            serde_json::json!({ "message": { "content": null, "refusal": "No." } }),
+            serde_json::json!({ "message": { "content": "{" }, "finish_reason": "content_filter" }),
+        ] {
+            let err = anyhow::Error::from(refusal(refused).expect("a refusal"));
+            assert_eq!(classify_llm_failure(&err.context("describing")), Refused);
+        }
+        for reply in [
+            serde_json::json!({ "message": { "content": "{}", "refusal": null }, "finish_reason": "stop" }),
+            serde_json::json!({ "message": { "content": "{" }, "finish_reason": "length" }),
+        ] {
+            assert!(refusal(reply).is_none());
+        }
+        for code in TEXT_ERROR_CODES {
+            assert_eq!(classify_llm_failure(&coded(400, code)), AboutText, "{code}");
+        }
         // A 400 naming our setup or spend is ours, even mid-pass after a
         // success; one that says nothing we recognise is unsure.
         for setup in SETUP_ERROR_CODES {
@@ -13852,17 +13920,17 @@ mod tests {
             "the THIRD consecutive miss must trip the threshold"
         );
         // A successful check between misses must clear the streak.
-        s.record_checked("sub2", print(1), now);
+        s.record("sub2", print(1), Standing::Described, now);
         assert_eq!(s.entries.get("sub2").unwrap().consecutive_unreachable, 0);
         assert!(!s.record_unreachable("sub2", now), "strike 1 of 3, again");
-        s.answered("sub2");
+        s.answer("sub2", print(2), false);
         assert_eq!(
             s.last_hash("sub2"),
             Some(print(1)),
-            "answered keeps the fingerprint"
+            "an answer alone keeps the fingerprint"
         );
         // Any answer breaks the run, even one whose content was not recorded.
-        s.answered("sub3");
+        s.answer("sub3", thin_print(1), false);
         assert!(
             !s.record_unreachable("sub3", now),
             "strike 1 of 3 after an answer"
@@ -13883,17 +13951,23 @@ mod tests {
             s.seed_if_new("sub1", now);
             match night {
                 'x' => stamped |= s.record_unreachable("sub1", now),
-                'o' => {
-                    s.answered("sub1");
-                    s.record_good("sub1");
-                    s.record_checked("sub1", print(1), now);
-                    stamped &= !s.may_restore("sub1");
-                }
-                't' => {
-                    s.answered("sub1");
-                    if counts_as_good(s.last_hash("sub1"), &ContentVerdict::ThinRender) {
-                        s.record_good("sub1");
-                        stamped &= !s.may_restore("sub1");
+                'o' | 't' => {
+                    // A different thin text every night.
+                    let seen = if night == 'o' {
+                        print(1)
+                    } else {
+                        thin_print(i as u64)
+                    };
+                    match s.answer("sub1", seen, stamped).unwrap() {
+                        Step::Baseline => s.record("sub1", seen, Standing::Described, now),
+                        Step::Describe => {
+                            s.record("sub1", seen, Standing::Described, now);
+                            stamped = false;
+                        }
+                        Step::Unchanged { restore } | Step::Thin { restore } => {
+                            stamped &= !restore;
+                        }
+                        Step::Wait => assert!(stamped),
                     }
                 }
                 '-' => {}
@@ -13945,8 +14019,7 @@ mod tests {
         // A miss starts the count again; a night that proves nothing does not,
         // but does not count either.
         assert_eq!(replay("xxxooooxoooo").last(), Some(&true));
-        assert_eq!(replay("xxxoo-tooo")[8..], [true, false]);
-        assert_eq!(replay("oxxxttttttt").last(), Some(&true));
+        assert_eq!(replay("oxxxoo-tooo")[9..], [true, false]);
         // Its old misses are forgiven with it, so one new miss does not hide it.
         assert_eq!(replay("xxxxxxooooox").last(), Some(&false));
     }
@@ -13963,23 +14036,409 @@ mod tests {
         assert!(!replay("xttttxttttxtttx").contains(&true));
     }
 
-    /// A site hidden as unreachable is listed again by its correction. If that
-    /// did not publish, the change must be seen again the next night, or the site
-    /// would read as unchanged but undescribed, and stay hidden.
+    /// A site that once had enough text to describe and is now always thin: after
+    /// ten thin answers in a row that is taken as how it looks, and the tenth is the
+    /// first of the five good checks it needs.
     #[test]
-    fn a_correction_that_did_not_publish_is_seen_again() {
-        let f = TmpFile::new("recheck-put-back");
-        let mut s = RecheckSchedule::load(f.path());
-        s.seed_if_new("sub1", 100);
-        for (prev, again) in [
-            (None, ContentVerdict::Baseline),
-            (Some(print(1)), ContentVerdict::Changed),
-        ] {
-            s.record_undescribed("sub1", print(2), 100);
-            s.put_back("sub1", prev, prev.is_some());
-            assert_eq!(content_verdict(s.last_hash("sub1"), print(2)), again);
-            assert_eq!(s.described("sub1"), prev.is_some());
+    fn a_site_that_became_thin_for_good_can_return() {
+        let nights = format!("oxxx{}", "t".repeat(14));
+        let stamped = replay(&nights);
+        assert_eq!(stamped[16..], [true, false], "{stamped:?}");
+        // A miss or a fuller answer starts the ten again.
+        for between in ["o", "x"] {
+            let nine = "t".repeat(9);
+            let nights = format!("oxxx{nine}{between}{nine}");
+            assert_eq!(replay(&nights).last(), Some(&true), "{nights}");
         }
+        // A night that proves nothing does not.
+        let nights = format!("oxxx{}-{}", "t".repeat(7), "t".repeat(7));
+        assert_eq!(replay(&nights).last(), Some(&false));
+    }
+
+    /// Every decision `run_recheck_pass` makes about a site that answered.
+    #[test]
+    fn next_step_covers_every_case() {
+        use ContentVerdict as V;
+        use Standing::*;
+        for standing in [None, Some(Described), Some(Pending), Some(Refused)] {
+            // A listed site: only a change reaches the model, nothing is restored.
+            for may in [false, true] {
+                let step = |v| next_step(v, standing, false, may);
+                assert_eq!(step(V::Baseline), Step::Baseline);
+                assert_eq!(step(V::Unchanged), Step::Unchanged { restore: false });
+                assert_eq!(step(V::ThinRender), Step::Thin { restore: false });
+                assert_eq!(step(V::Changed), Step::Describe);
+            }
+            // A hidden one that has not been good for long enough: nothing.
+            let step = |v| next_step(v, standing, true, false);
+            assert_eq!(step(V::Baseline), Step::Wait);
+            assert_eq!(step(V::Unchanged), Step::Unchanged { restore: false });
+            assert_eq!(step(V::ThinRender), Step::Thin { restore: false });
+            assert_eq!(step(V::Changed), Step::Wait);
+            // And one that has.
+            let step = |v| next_step(v, standing, true, true);
+            assert_eq!(step(V::Baseline), Step::Describe);
+            assert_eq!(step(V::Changed), Step::Describe);
+            assert_eq!(
+                step(V::Unchanged),
+                match standing {
+                    Some(Pending) => Step::Describe,
+                    _ => Step::Unchanged {
+                        restore: standing == Some(Described)
+                    },
+                }
+            );
+            assert_eq!(
+                step(V::ThinRender),
+                Step::Thin {
+                    restore: standing != Some(Refused)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_change_lists_a_site_with_real_content_unless_refused() {
+        use Standing::*;
+        for standing in [None, Some(Described), Some(Pending)] {
+            assert!(restore_unconfirmed(true, standing, Some(print(2))));
+            assert!(!restore_unconfirmed(false, standing, Some(print(2))));
+            for second in [None, Some(thin_print(2))] {
+                assert!(!restore_unconfirmed(true, standing, second));
+            }
+        }
+        assert!(!restore_unconfirmed(true, Some(Refused), Some(print(2))));
+    }
+
+    const GOOD_REPLY: &str = r#"{"title":"Fresh Title","snippet":"A site about bread.","tags":[],"suitable_for_general_audience":true,"volatility":"feed","distributes_complete_works":false,"distinct_rightsholders":0,"claims_own_authorship":false,"release_markers":false,"recognized_commercial_work":false}"#;
+
+    /// One site, checked nightly by the real `run_recheck_pass` against a fake
+    /// renderer, `atlasctl` and model.
+    struct RecheckWorld {
+        dir: tempfile::TempDir,
+        hidden: bool,
+        night: u64,
+        /// The assistant message the model answers with.
+        reply: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for RecheckWorld {
+        fn drop(&mut self) {
+            TEST_OPENAI_URL.with(|c| *c.borrow_mut() = None);
+            TEST_OPENAI_KEY.with(|c| *c.borrow_mut() = None);
+        }
+    }
+
+    impl RecheckWorld {
+        /// `last` is the text last seen, and what became of it.
+        fn new(hidden: bool, last: Option<(&str, Standing)>) -> Self {
+            use std::io::{Read, Write};
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::{atomic::AtomicUsize, atomic::Ordering, Arc, Mutex};
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path().display();
+            for (name, script) in [
+                (
+                    "render",
+                    format!(
+                        "#!/bin/sh\nif [ -f '{d}/second' ] && [ -f '{d}/again' ]; then \
+                         cat '{d}/second'; else touch '{d}/again'; cat '{d}/first'; fi\n"
+                    ),
+                ),
+                (
+                    "atlasctl",
+                    format!(
+                        "#!/bin/sh\ncase \"$*\" in\n\
+                         *' apps --json'*) echo '{{\"apps\":{{}}}}' ;;\n\
+                         *' show --json'*) cat '{d}/live' ;;\n\
+                         *' update '*) cp '{d}/schedule' '{d}/at-publish'; [ ! -f '{d}/no-publish' ] || exit 1; \
+                         echo \"$*\" >> '{d}/updates' ;;\n\
+                         *) exit 1 ;;\nesac\n"
+                    ),
+                ),
+            ] {
+                let p = dir.path().join(name);
+                fs::write(&p, script).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+
+            let reply = Arc::new(Mutex::new(serde_json::json!({ "content": GOOD_REPLY })));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (r, c) = (Arc::clone(&reply), Arc::clone(&calls));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    // The whole request, or closing would reset the connection.
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut chunk).unwrap_or(0);
+                        raw.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                        let whole = text.split_once("\r\n\r\n").is_some_and(|(head, _)| {
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .map_or(0, |v| v.trim().parse().unwrap());
+                            raw.len() >= head.len() + 4 + len
+                        });
+                        if n == 0 || whole {
+                            break;
+                        }
+                    }
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let body = serde_json::json!({
+                        "choices": [{ "message": r.lock().unwrap().clone() }],
+                        "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+                    })
+                    .to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            TEST_OPENAI_URL.with(|c| *c.borrow_mut() = Some(format!("http://{addr}/v1")));
+            TEST_OPENAI_KEY.with(|c| *c.borrow_mut() = Some("test-openai-key".into()));
+
+            let w = Self {
+                dir,
+                hidden,
+                night: 0,
+                reply,
+                calls,
+            };
+            if let Some((text, standing)) = last {
+                let mut s = RecheckSchedule::load(&w.dir.path().join("schedule"));
+                s.seed_if_new("site", 0);
+                s.record("site", content_print(&Self::text(text)), standing, 0);
+                assert!(s.save());
+            }
+            w
+        }
+
+        /// A describable text, unless `about` is empty.
+        fn text(about: &str) -> String {
+            if about.is_empty() {
+                return "Loading".into();
+            }
+            format!("All about {about}. ").repeat(20)
+        }
+
+        fn reply(&self, message: serde_json::Value) {
+            *self.reply.lock().unwrap() = message;
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// One pass in which the site renders `texts` in turn. Returns the updates
+        /// it published.
+        fn night(&mut self, texts: &[&str]) -> Vec<String> {
+            use clap::Parser;
+            let at = |name: &str| self.dir.path().join(name);
+            for name in ["again", "second", "updates"] {
+                let _ = fs::remove_file(at(name));
+            }
+            for (name, about) in ["first", "second"].iter().zip(texts) {
+                let text = Self::text(about);
+                let page = serde_json::json!({
+                    "ok": true, "status": 200, "text": text,
+                    "html": format!("<html><body>{text}</body></html>"),
+                });
+                fs::write(at(name), page.to_string()).unwrap();
+            }
+            let status = if self.hidden { "unreachable" } else { "live" };
+            let live = serde_json::json!([{
+                "subject_id": "site", "version": 1, "kind": "Site",
+                "locator": "freenet:9Ebskq4y7NvJpTQTrF1FAxU8g6bR4Rhe4TRikXba55EJ/",
+                "verified": { "last_verified_at": 1, "status": status },
+            }]);
+            fs::write(at("live"), live.to_string()).unwrap();
+            let cli = Cli::parse_from([
+                "atlas-crawler",
+                "--recheck",
+                "--sources",
+                "unused",
+                "--node",
+                "ws://127.0.0.1:1/v1/contract/command",
+                "--atlasctl",
+                at("atlasctl").to_str().unwrap(),
+                "--node-bin",
+                at("render").to_str().unwrap(),
+                "--renderer",
+                "render.js",
+            ]);
+            self.night += 1;
+            let now = self.night * 86_400;
+            let mut ledger = SpendLedger::load(&at("spend"), now);
+            let mut budget = Budget::new(&mut ledger, 20, 10_000, 99, 5_000_000, &prices());
+            run_recheck_pass(
+                &cli,
+                &at("schedule"),
+                &at("decisions"),
+                &mut budget,
+                &prices(),
+                now,
+            )
+            .unwrap();
+            let updates: Vec<String> = fs::read_to_string(at("updates"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if updates.iter().any(|u| u.contains("--verified=live")) {
+                self.hidden = false;
+            }
+            updates
+        }
+
+        /// Nights that must publish nothing.
+        fn quiet_nights(&mut self, n: usize, about: &str) {
+            for i in 0..n {
+                assert_eq!(self.night(&[about]), [""; 0], "quiet night {i}");
+            }
+        }
+
+        /// A night that must list the site again with a new description.
+        fn corrected_night(&mut self, about: &str) {
+            let updates = self.night(&[about]);
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            assert!(updates[0].contains("--verified=live"), "{updates:?}");
+            assert!(updates[0].contains("--title=Fresh Title"), "{updates:?}");
+        }
+
+        /// A night that must list the site again as it was.
+        fn restored_night(&mut self, texts: &[&str]) {
+            let updates = self.night(texts);
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            assert!(updates[0].contains("--verified=live"), "{updates:?}");
+            assert!(!updates[0].contains("--title"), "{updates:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_unchanged_site_is_listed_again_on_its_fifth_good_night() {
+        let mut w = RecheckWorld::new(true, Some(("bread", Standing::Described)));
+        w.quiet_nights(4, "bread");
+        w.restored_night(&["bread"]);
+        w.quiet_nights(1, "bread");
+        assert_eq!(w.calls(), 0);
+    }
+
+    /// No model call until the site has been good for long enough, then a new
+    /// description, whether or not it was seen before it was hidden.
+    #[test]
+    fn a_hidden_changed_site_is_described_on_its_fifth_good_night() {
+        for last in [None, Some(("cake", Standing::Described))] {
+            let mut w = RecheckWorld::new(true, last);
+            w.quiet_nights(4, "bread");
+            assert_eq!(w.calls(), 0);
+            w.corrected_night("bread");
+            w.quiet_nights(1, "bread");
+            assert_eq!(w.calls(), 1);
+        }
+    }
+
+    #[test]
+    fn a_hidden_site_is_described_again_after_a_malformed_reply() {
+        let mut w = RecheckWorld::new(true, Some(("cake", Standing::Described)));
+        w.reply(serde_json::json!({ "content": "sorry, what?" }));
+        w.quiet_nights(6, "bread");
+        assert_eq!(w.calls(), 2);
+        w.reply(serde_json::json!({ "content": GOOD_REPLY }));
+        w.corrected_night("bread");
+    }
+
+    /// Listed, the site is still shown, so one bad reply is not paid for again.
+    #[test]
+    fn a_listed_site_pays_once_for_a_malformed_reply() {
+        let mut w = RecheckWorld::new(false, Some(("cake", Standing::Described)));
+        w.reply(serde_json::json!({ "content": "sorry, what?" }));
+        w.quiet_nights(3, "bread");
+        assert_eq!(w.calls(), 1);
+    }
+
+    #[test]
+    fn a_hidden_site_is_described_again_after_a_correction_did_not_publish() {
+        let mut w = RecheckWorld::new(true, Some(("cake", Standing::Described)));
+        let block = w.dir.path().join("no-publish");
+        fs::write(&block, "").unwrap();
+        w.quiet_nights(5, "bread");
+        assert_eq!(w.calls(), 1);
+        // Already on disk when the publish starts, so a pass killed during it loses
+        // nothing either.
+        let saved = fs::read_to_string(w.dir.path().join("at-publish")).unwrap();
+        assert!(saved.contains(Standing::Pending.tag()), "{saved}");
+        fs::remove_file(&block).unwrap();
+        w.corrected_night("bread");
+    }
+
+    /// The change was consumed while the site was still listed (its correction did
+    /// not publish, or the pass was killed before it), and it was hidden later.
+    #[test]
+    fn a_correction_lost_before_the_site_was_hidden_is_made_up_for() {
+        let mut w = RecheckWorld::new(false, Some(("cake", Standing::Described)));
+        let block = w.dir.path().join("no-publish");
+        fs::write(&block, "").unwrap();
+        // Listed, it is paid for once and left as it is.
+        w.quiet_nights(3, "bread");
+        assert_eq!(w.calls(), 1);
+        fs::remove_file(&block).unwrap();
+        w.hidden = true;
+        // Its three good nights while listed count.
+        w.quiet_nights(1, "bread");
+        w.corrected_night("bread");
+        assert_eq!(w.calls(), 2);
+    }
+
+    /// Neither kind of refusal may be retried, or list the site again.
+    #[test]
+    fn a_refused_site_stays_hidden() {
+        for message in [
+            serde_json::json!({ "content": GOOD_REPLY
+                .replace("_audience\":true", "_audience\":false") }),
+            serde_json::json!({ "content": null, "refusal": "I can't help with that." }),
+        ] {
+            let mut w = RecheckWorld::new(true, Some(("cake", Standing::Described)));
+            w.reply(message);
+            w.quiet_nights(5, "bread");
+            assert_eq!(w.calls(), 1);
+            w.reply(serde_json::json!({ "content": GOOD_REPLY }));
+            w.quiet_nights(3, "bread");
+            assert_eq!(w.calls(), 1, "the same text is not asked about again");
+            w.corrected_night("rolls");
+        }
+    }
+
+    #[test]
+    fn a_hidden_site_that_became_thin_for_good_is_listed_again() {
+        for standing in [Standing::Described, Standing::Pending] {
+            let mut w = RecheckWorld::new(true, Some(("bread", standing)));
+            w.quiet_nights(13, "");
+            w.restored_night(&[""]);
+            assert_eq!(w.calls(), 0);
+        }
+        let mut w = RecheckWorld::new(true, Some(("bread", Standing::Refused)));
+        w.quiet_nights(16, "");
+    }
+
+    #[test]
+    fn a_hidden_site_that_never_renders_the_same_twice_is_listed_again() {
+        let mut w = RecheckWorld::new(true, Some(("bread", Standing::Described)));
+        for _ in 0..4 {
+            assert_eq!(w.night(&["cake", "rolls"]), [""; 0]);
+        }
+        // Not if its second render was a loading shell.
+        assert_eq!(w.night(&["cake", ""]), [""; 0]);
+        w.restored_night(&["cake", "rolls"]);
+        assert_eq!(w.calls(), 0);
     }
 
     /// A schedule written before the check history existed keeps its fingerprint
@@ -13992,14 +14451,16 @@ mod tests {
             f.path(),
             "old\t100\t100\tp2:42:99\t1\t2\n\
              bad\t100\t100\tp2:42:99\t1\t2\tox?\n\
+             bad\t100\t100\tp2:42:99\t1\t2\tox\tmany\n\
              good\t100\t100\tp2:42:99\t1\t0\txooooo\n",
         )
         .unwrap();
         let mut s = RecheckSchedule::load(f.path());
         assert!(s.last_hash("old").is_some());
-        assert!(!s.may_restore("old"));
+        assert!(s.good_streak("old") < RECHECK_RESTORE_GOOD);
         assert!(!s.entries.contains_key("bad"));
-        assert!(s.may_restore("good"));
+        assert!(s.good_streak("good") >= RECHECK_RESTORE_GOOD);
+        assert_eq!(s.entries["good"].thin_run, 0);
         assert!(s.record_unreachable("old", 200), "the third in a row");
     }
 
@@ -14027,12 +14488,13 @@ mod tests {
             let mut s = RecheckSchedule::load(f.path());
             let now = 1_000_000;
             s.seed_if_new("sub1", now);
-            s.record_checked(
+            s.record(
                 "sub1",
                 ThinPrint {
                     visible: 42,
                     hash: 99,
                 },
+                Standing::Pending,
                 now,
             );
             assert!(s.save());
@@ -14041,6 +14503,7 @@ mod tests {
         let e = reloaded.entries.get("sub1").expect("must survive a reload");
         assert_eq!(e.current_interval_secs, RECHECK_INTERVAL_SECS);
         assert_eq!(e.next_check_due, 1_000_000 + RECHECK_INTERVAL_SECS);
+        assert_eq!(e.standing, Standing::Pending);
         assert_eq!(
             e.last_content_hash,
             Some(ThinPrint {
@@ -14052,17 +14515,26 @@ mod tests {
 
     #[test]
     fn recheck_hash_encoding_round_trips() {
-        assert_eq!(decode_recheck_hash(&encode_recheck_hash(None, true)), None);
+        assert_eq!(
+            decode_recheck_hash(&encode_recheck_hash(None, Standing::Described)),
+            None
+        );
         let print = ThinPrint {
             visible: 123,
             hash: 456,
         };
-        for described in [true, false] {
+        for standing in Standing::ALL {
             assert_eq!(
-                decode_recheck_hash(&encode_recheck_hash(Some(print), described)),
-                Some((print, described))
+                decode_recheck_hash(&encode_recheck_hash(Some(print), standing)),
+                Some((print, standing))
             );
         }
+        // What older versions wrote for a change consumed without a correction,
+        // which may have been a refusal.
+        assert_eq!(
+            decode_recheck_hash("p2u:123:456"),
+            Some((print, Standing::Refused))
+        );
         // Corrupt input reads as absent, never as a wrong (silently trusted) value.
         // An untagged (pre-`content_print`) fingerprint reads as absent too.
         assert_eq!(decode_recheck_hash("123:456"), None);

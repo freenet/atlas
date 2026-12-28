@@ -508,8 +508,8 @@ fn browsable<'a>(
 /// Whether the crawler found this site broken. It keeps checking hidden sites
 /// and lifts the mark once they work again.
 ///
-/// Sites only: the crawler marks one after repeated misses, while a room gets the
-/// same mark from `atlasctl room-refresh` after a single failed read.
+/// Sites only. `atlasctl room-refresh` puts the same mark on a room it could not
+/// read for a day, and such a room stays listed.
 ///
 /// Matches the one status that says so. Most entries have no `verified` at all,
 /// and an unknown status is no evidence that a site is down, so both stay shown.
@@ -695,8 +695,8 @@ mod tests {
         }
     }
 
-    /// Rooms carry the same mark, but `atlasctl room-refresh` sets it after a
-    /// single failed read, so it does not show that a room is broken.
+    /// Rooms carry the same mark, set by `atlasctl room-refresh`, but only sites are
+    /// hidden for it.
     #[test]
     fn an_unreachable_room_stays_shown() {
         let room = IndexEntry {
