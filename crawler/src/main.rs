@@ -5105,9 +5105,8 @@ fn recheck_update(
     Ok(())
 }
 
-/// How the published description relates to the recorded fingerprint. Only a
-/// `Described` site may be restored to `live`, which means "still describable as
-/// listed".
+/// How the published description relates to the recorded fingerprint. It decides
+/// how a hidden site that works again is listed: see [`next_step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
     /// The description reflects it, or is taken to (a first sighting).
@@ -6002,10 +6001,10 @@ fn run_recheck_pass(
         // refusal, output that did not parse, a rejected update. Leaving the
         // subject "changed" would buy it again every day; what was lost goes to
         // the decision log for a curator instead. Unless it was refused it is
-        // recorded as `Standing::Pending`, so a hidden site, which only a
-        // correction can list again, is described again the next night. Any other
-        // failure records nothing (see `classify_llm_failure`), so a rename seen
-        // on a bad day, or while the key is broken, is not lost.
+        // recorded as `Standing::Pending`, so a hidden site is described again the
+        // next night. Any other failure records nothing (see
+        // `classify_llm_failure`), so a rename seen on a bad day, or while the key
+        // is broken, is not lost.
         let desc = match desc_result {
             Ok(d) => {
                 model_answered = true;
