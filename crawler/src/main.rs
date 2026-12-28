@@ -10029,6 +10029,16 @@ fn markup_only(html: &str) -> String {
     // ASCII only, so offsets match `html`: see `extract_tag`.
     let lower = html.to_ascii_lowercase();
     let find = |from: usize, what: &str| lower[from..].find(what).map(|i| from + i);
+    // Where the element's text ends: `</script-x>` does not end a script.
+    let end_of_text = |mut from: usize, end_tag: &str| {
+        while let Some(i) = find(from, end_tag) {
+            from = i + end_tag.len();
+            if !continues_tag_name(&lower[from..]) {
+                return i;
+            }
+        }
+        html.len()
+    };
     let mut out = String::with_capacity(html.len());
     let mut at = 0;
     while let Some(lt) = find(at, "<") {
@@ -10045,24 +10055,34 @@ fn markup_only(html: &str) -> String {
             continue;
         }
         let tag_end = tag_end(html, lt);
-        out.push_str(&html[lt..tag_end]);
-        let name_len = after
-            .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-            .unwrap_or(after.len());
-        at = match &after[..name_len] {
-            "script" => find(tag_end, "</script").unwrap_or(html.len()),
-            "style" => find(tag_end, "</style").unwrap_or(html.len()),
+        let is = |name: &str| {
+            after
+                .strip_prefix(name)
+                .is_some_and(|rest| !continues_tag_name(rest))
+        };
+        // The tag of a script or style goes with its body.
+        at = if is("script") {
+            end_of_text(tag_end, "</script")
+        } else if is("style") {
+            end_of_text(tag_end, "</style")
+        } else {
             // A title holds text, so a `<script>` in it opens nothing.
-            "title" => {
-                let end = find(tag_end, "</title").unwrap_or(html.len());
-                out.push_str(&html[tag_end..end]);
-                end
-            }
-            _ => tag_end,
+            let end = if is("title") {
+                end_of_text(tag_end, "</title")
+            } else {
+                tag_end
+            };
+            out.push_str(&html[lt..end]);
+            end
         };
     }
     out.push_str(&html[at..]);
     out
+}
+
+/// Whether a tag name goes on into `rest`, making it a longer, different name.
+fn continues_tag_name(rest: &str) -> bool {
+    !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
 }
 
 /// The offset just past the `>` that closes the tag opened at `lt`, skipping any
@@ -10111,17 +10131,18 @@ fn extract_meta(html: &str, name: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let needle = format!("\"{}\"", name.to_ascii_lowercase());
     let mut idx = 0;
-    while let Some(pos) = lower[idx..].find(&needle) {
-        let abs = idx + pos;
-        idx = abs + needle.len();
-        let Some(tag_start) = lower[..abs].rfind("<meta") else {
+    // Tag by tag, never back from a mention of the name: a hostile page can hold
+    // hundreds of thousands of those.
+    while let Some(pos) = lower[idx..].find("<meta") {
+        let start = idx + pos;
+        let end = tag_end(html, start);
+        idx = end;
+        if continues_tag_name(&lower[start + "<meta".len()..])
+            || !lower[start..end].contains(&needle)
+        {
             continue;
-        };
-        let tag_end = tag_end(html, tag_start);
-        if tag_end <= abs {
-            continue; // that tag closed before the name: this is not in a <meta>
         }
-        if let Some(c) = extract_attr(&html[tag_start..tag_end], "content") {
+        if let Some(c) = extract_attr(&html[start..end], "content") {
             if !c.trim().is_empty() {
                 return Some(decode_entities(c.trim()));
             }
@@ -16618,6 +16639,18 @@ mod tests {
             ),
             ("1 < 2 <title>T</title>", "a bare angle bracket"),
             (
+                "<script>'</script-x><title>no</title>'</script><title>T</title>",
+                "another element's end tag in a script",
+            ),
+            (
+                "<style>/*</styles><title>no</title>*/</style><title>T</title>",
+                "another element's end tag in a style",
+            ),
+            (
+                "<script data-x='<title>no</title>'></script><title>T</title>",
+                "a title in a script's attribute",
+            ),
+            (
                 "<script src='x'></script >\u{130}<title>T</title>",
                 "spaced end tag",
             ),
@@ -16646,6 +16679,16 @@ mod tests {
             None,
             "the name in body text is not a meta tag"
         );
+        assert_eq!(
+            extract_meta(
+                "<p>\"description\"</p><metadata name=\"description\" content=\"no\">\
+                 <meta content=\"a > b\" name=\"description\">",
+                "description"
+            )
+            .as_deref(),
+            Some("a > b"),
+            "the search goes on to the real meta tag"
+        );
         // Never closed: a browser reads the rest of the page as the script too.
         for html in [
             "<script><title>no</title>",
@@ -16655,6 +16698,60 @@ mod tests {
         ] {
             assert_eq!(title(html), None, "{html}");
         }
+    }
+
+    /// Page HTML is a stranger's. Looking back for the enclosing tag from every
+    /// mention of the name took time quadratic in the page: minutes at this size,
+    /// hours at `RENDER_MAX_BYTES`, with nothing to stop it.
+    #[test]
+    fn a_hostile_page_cannot_stall_the_head_signals() {
+        let many = |s: &str| s.repeat(300_000 / s.len());
+        let name = many("\"description\"");
+        for html in [
+            name.clone(),
+            format!("<meta {name}"),
+            format!("<meta a=\"{name}"),
+            format!("<meta {name}>"),
+            many("<meta a=\"description\">"),
+            many("<meta "),
+            many("<!--"),
+            many("<!-->"),
+            many("<"),
+            many("<a "),
+            many("<script></script>"),
+            format!("<script>{}", many("</script-x")),
+        ] {
+            let start = std::time::Instant::now();
+            assert_eq!(extract_meta(&html, "description"), None);
+            assert_eq!(extract_tag(&html, "<title>", "</title>"), None);
+            let took = start.elapsed();
+            // Linear is well under a second even in a debug build on a busy host.
+            assert!(took.as_secs() < 10, "{took:?} for {}...", &html[..20]);
+        }
+    }
+
+    /// How a listing described from the gateway's script is put right: the sweep
+    /// recorded a fingerprint of the script, so the site's own text is a change.
+    #[test]
+    fn a_listing_described_from_the_gateway_script_is_described_again() {
+        let script = "window.parent.postMessage({ type: 'title' }, '*');\n".repeat(200);
+        let page = Page {
+            html: format!("<script>// <title>\n{script}</script><title>Tube</title>"),
+            text: "A video stored on Freenet. ".repeat(20),
+            extra_pages: Vec::new(),
+            extra_texts: Vec::new(),
+            truncated: false,
+            rendered: true,
+        };
+        let verdict = content_verdict(
+            Some(content_print(&script)),
+            content_print(&page.text_for_classification()),
+        );
+        assert_eq!(verdict, ContentVerdict::Changed);
+        assert_eq!(
+            next_step(verdict, Some(Standing::Described), false, false),
+            Step::Describe
+        );
     }
 
     /// THE regression this whole change exists for. Freebird's actual rendered
