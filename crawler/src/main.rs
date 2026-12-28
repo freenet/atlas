@@ -4149,9 +4149,10 @@ fn run_once(
 // `--recheck`), run once a day by `atlas-recheck.timer`. It walks the LIVE index
 // (`atlasctl show --json`, never the pending queue), re-renders every
 // crawler-described site that is due, and compares a fingerprint of the fresh
-// text with the one recorded last time. Rendering costs no tokens; only a
-// fingerprint that DIFFERS from a recorded one leads to an LLM call, which then
-// corrects the published title/snippet or flags the entry for a curator.
+// text with the one recorded last time. Rendering costs no tokens. An LLM call,
+// which then corrects the published title/snippet or flags the entry for a
+// curator, needs a fingerprint that DIFFERS from a recorded one, or a hidden site
+// that works again and needs a new description (see `next_step`).
 //
 // The schedule itself (`RecheckSchedule`) is crawler-local bookkeeping, NEVER
 // published to the signed contract: every write to a signed entry costs a
@@ -5114,7 +5115,8 @@ enum Standing {
     /// A change was consumed, but no correction for it is known to have been
     /// published: the re-description failed, the publish failed, or the pass was
     /// killed before it. A listed site is left as it is. A hidden one is described
-    /// again once it may be restored, because only a correction can list it.
+    /// again once it may be restored. Only if its text cannot be described (always
+    /// thin, or never the same twice) is it then listed as it was.
     Pending,
     /// The model refused this text, so the site stays hidden, if it is, until the
     /// text changes or a curator acts.
@@ -5540,7 +5542,7 @@ fn content_print(body: &str) -> ThinPrint {
 /// What a fresh fingerprint means against the one recorded last time.
 #[derive(Debug, PartialEq, Eq)]
 enum ContentVerdict {
-    /// Nothing recorded yet: record this one, and call no model.
+    /// Nothing recorded yet. For a listed site: record this one, and call no model.
     Baseline,
     Unchanged,
     /// A render too thin to describe that does not exactly match the recorded
@@ -5601,10 +5603,9 @@ enum Step {
 /// unreachable, and whether it has been good for long enough to be listed again
 /// (`may_restore`, see [`RECHECK_RESTORE_GOOD`]).
 ///
-/// `live` means "fetched, and still describable as listed", not merely reachable.
-/// So the stamp is lifted only where that is true: unchanged content the published
-/// description reflects, a site whose normal look is too thin to describe, or a
-/// correction (which writes `live` itself). A text the model refused keeps it.
+/// The stamp is lifted from unchanged content the published description reflects,
+/// from a site whose normal look is too thin to describe, and by a correction
+/// (which writes `live` itself). A text the model refused keeps it.
 fn next_step(
     verdict: ContentVerdict,
     standing: Option<Standing>,
@@ -5618,7 +5619,7 @@ fn next_step(
         // was down (or the schedule was lost while it was): that one is described
         // afresh, and the correction is what lifts its stamp.
         ContentVerdict::Baseline if !stamped => Step::Baseline,
-        // Only a correction can list this one again, and it never got one.
+        // The correction it never got is what should list this one again.
         ContentVerdict::Unchanged if restorable && standing == Some(Standing::Pending) => {
             Step::Describe
         }
@@ -5626,7 +5627,7 @@ fn next_step(
             restore: restorable && standing == Some(Standing::Described),
         },
         ContentVerdict::ThinRender => Step::Thin {
-            restore: restorable && matches!(standing, None | Some(Standing::Described)),
+            restore: restorable && standing != Some(Standing::Refused),
         },
         // Publishing a correction lifts the stamp, so it waits too.
         ContentVerdict::Baseline | ContentVerdict::Changed if stamped && !may_restore => Step::Wait,
@@ -5645,7 +5646,7 @@ fn restore_unconfirmed(
     second: Option<ThinPrint>,
 ) -> bool {
     stamped
-        && standing == Some(Standing::Described)
+        && standing != Some(Standing::Refused)
         && second.is_some_and(|p| p.visible >= MIN_DESCRIBABLE_CHARS)
 }
 
@@ -13777,10 +13778,9 @@ mod tests {
             }
             .into()
         };
-        assert_eq!(
-            classify_llm_failure(&coded(400, "content_policy_violation")),
-            Refused
-        );
+        for code in REFUSAL_ERROR_CODES {
+            assert_eq!(classify_llm_failure(&coded(400, code)), Refused, "{code}");
+        }
         let refusal =
             |choice: serde_json::Value| model_refusal(&serde_json::json!({ "choices": [choice] }));
         for refused in [
@@ -13796,10 +13796,9 @@ mod tests {
         ] {
             assert!(refusal(reply).is_none());
         }
-        assert_eq!(
-            classify_llm_failure(&coded(400, "context_length_exceeded")),
-            AboutText
-        );
+        for code in TEXT_ERROR_CODES {
+            assert_eq!(classify_llm_failure(&coded(400, code)), AboutText, "{code}");
+        }
         // A 400 naming our setup or spend is ours, even mid-pass after a
         // success; one that says nothing we recognise is unsure.
         for setup in SETUP_ERROR_CODES {
@@ -14093,23 +14092,23 @@ mod tests {
             assert_eq!(
                 step(V::ThinRender),
                 Step::Thin {
-                    restore: matches!(standing, None | Some(Described))
+                    restore: standing != Some(Refused)
                 }
             );
         }
     }
 
     #[test]
-    fn an_unconfirmed_change_lists_only_a_described_site_with_real_content() {
+    fn an_unconfirmed_change_lists_a_site_with_real_content_unless_refused() {
         use Standing::*;
-        assert!(restore_unconfirmed(true, Some(Described), Some(print(2))));
-        assert!(!restore_unconfirmed(false, Some(Described), Some(print(2))));
-        for standing in [None, Some(Pending), Some(Refused)] {
-            assert!(!restore_unconfirmed(true, standing, Some(print(2))));
+        for standing in [None, Some(Described), Some(Pending)] {
+            assert!(restore_unconfirmed(true, standing, Some(print(2))));
+            assert!(!restore_unconfirmed(false, standing, Some(print(2))));
+            for second in [None, Some(thin_print(2))] {
+                assert!(!restore_unconfirmed(true, standing, second));
+            }
         }
-        for second in [None, Some(thin_print(2))] {
-            assert!(!restore_unconfirmed(true, Some(Described), second));
-        }
+        assert!(!restore_unconfirmed(true, Some(Refused), Some(print(2))));
     }
 
     const GOOD_REPLY: &str = r#"{"title":"Fresh Title","snippet":"A site about bread.","tags":[],"suitable_for_general_audience":true,"volatility":"feed","distributes_complete_works":false,"distinct_rightsholders":0,"claims_own_authorship":false,"release_markers":false,"recognized_commercial_work":false}"#;
@@ -14154,7 +14153,7 @@ mod tests {
                         "#!/bin/sh\ncase \"$*\" in\n\
                          *' apps --json'*) echo '{{\"apps\":{{}}}}' ;;\n\
                          *' show --json'*) cat '{d}/live' ;;\n\
-                         *' update '*) [ ! -f '{d}/no-publish' ] || exit 1; \
+                         *' update '*) cp '{d}/schedule' '{d}/at-publish'; [ ! -f '{d}/no-publish' ] || exit 1; \
                          echo \"$*\" >> '{d}/updates' ;;\n\
                          *) exit 1 ;;\nesac\n"
                     ),
@@ -14358,6 +14357,15 @@ mod tests {
         w.corrected_night("bread");
     }
 
+    /// Listed, the site is still shown, so one bad reply is not paid for again.
+    #[test]
+    fn a_listed_site_pays_once_for_a_malformed_reply() {
+        let mut w = RecheckWorld::new(false, Some(("cake", Standing::Described)));
+        w.reply(serde_json::json!({ "content": "sorry, what?" }));
+        w.quiet_nights(3, "bread");
+        assert_eq!(w.calls(), 1);
+    }
+
     #[test]
     fn a_hidden_site_is_described_again_after_a_correction_did_not_publish() {
         let mut w = RecheckWorld::new(true, Some(("cake", Standing::Described)));
@@ -14365,6 +14373,10 @@ mod tests {
         fs::write(&block, "").unwrap();
         w.quiet_nights(5, "bread");
         assert_eq!(w.calls(), 1);
+        // Already on disk when the publish starts, so a pass killed during it loses
+        // nothing either.
+        let saved = fs::read_to_string(w.dir.path().join("at-publish")).unwrap();
+        assert!(saved.contains(Standing::Pending.tag()), "{saved}");
         fs::remove_file(&block).unwrap();
         w.corrected_night("bread");
     }
@@ -14408,10 +14420,14 @@ mod tests {
 
     #[test]
     fn a_hidden_site_that_became_thin_for_good_is_listed_again() {
-        let mut w = RecheckWorld::new(true, Some(("bread", Standing::Described)));
-        w.quiet_nights(13, "");
-        w.restored_night(&[""]);
-        assert_eq!(w.calls(), 0);
+        for standing in [Standing::Described, Standing::Pending] {
+            let mut w = RecheckWorld::new(true, Some(("bread", standing)));
+            w.quiet_nights(13, "");
+            w.restored_night(&[""]);
+            assert_eq!(w.calls(), 0);
+        }
+        let mut w = RecheckWorld::new(true, Some(("bread", Standing::Refused)));
+        w.quiet_nights(16, "");
     }
 
     #[test]

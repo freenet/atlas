@@ -4195,7 +4195,7 @@ JSON
         let mut ledger = SpendLedger::load(&dir.path().join("spend.txt"), 1_000);
         let mut budget = Budget::new(&mut ledger, 20, 100, 20, 5_000_000, &prices);
 
-        // Strike 1: LlmFailure::AboutText at t=1_000 -> inconclusive, backoff 600s.
+        // Strike 1: LlmFailure::Refused at t=1_000 -> inconclusive, backoff 600s.
         let mut llm_calls = 0usize;
         let s1 = monitor_indexed_rooms_with(
             &live,

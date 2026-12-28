@@ -748,6 +748,14 @@ fn only_a_long_run_of_failed_reads_marks_a_room_and_never_delists_it() {
         assert!(p.actions.is_empty(), "{:?}", p.notes);
     }
 
+    // Nor does any run if the room was verified live since, by another reader.
+    let stale = FailedReads {
+        reads: 100,
+        first_at: 0,
+    };
+    let p = plan_unreachable(&idx.state, &vk, &stale, 99 + GRACE).unwrap();
+    assert!(p.actions.is_empty(), "{:?}", p.notes);
+
     // Past both, the entry is marked unreachable (and keeps its title).
     let long = run(UNREACHABLE_READS);
     let t = t + GRACE;

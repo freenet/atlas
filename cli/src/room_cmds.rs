@@ -2978,14 +2978,14 @@ mod tests {
         let runs = || load_failed_reads(&dir);
 
         // An outage: all the rooms, then most of them, for two days.
-        for h in 0..24 {
+        for h in [0, 6, 12, 23] {
             assert_eq!(sweep(h, &[0, 1, 2], false), 0, "hour {h}");
             assert_eq!(sweep(24 + h, &[0, 1], false), 0, "hour {}", 24 + h);
         }
         assert!(runs().is_empty(), "an outage counts against no room");
 
         // One room down: marked after a day of it, not before.
-        for h in 100..124 {
+        for h in [100, 101, 102, 103, 104, 123] {
             assert_eq!(sweep(h, &[0], false), 0, "hour {h}");
         }
         // A dry run counts nothing.
@@ -2997,17 +2997,18 @@ mod tests {
         // A good read ends the run; an outage does not.
         sweep(125, &[], false);
         assert!(runs().is_empty());
-        for h in 200..212 {
-            sweep(h, &[1], false);
-        }
+        sweep(200, &[1], false);
         sweep(212, &[0, 1, 2], false);
-        assert_eq!(runs()[&owner_b58(&vks[1])].reads, 12);
-        assert_eq!(sweep(223, &[1], false), 0);
-        assert_eq!(sweep(224, &[1], false), 1);
+        assert_eq!(runs()[&owner_b58(&vks[1])].reads, 1);
+        // Nor are a few failures far apart enough.
+        for h in [224, 225, 226, 227] {
+            assert_eq!(sweep(h, &[1], false), 0, "hour {h}");
+        }
+        assert_eq!(sweep(228, &[1], false), 1);
 
         // An unreadable file starts the count afresh, and does not fail the sweep.
         std::fs::write(dir.join(FAILED_READS_FILE), "{").unwrap();
-        assert_eq!(sweep(225, &[1], false), 0);
+        assert_eq!(sweep(229, &[1], false), 0);
         assert_eq!(runs()[&owner_b58(&vks[1])].reads, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

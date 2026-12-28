@@ -695,8 +695,8 @@ mod tests {
         }
     }
 
-    /// Rooms carry the same mark, but `atlasctl room-refresh` sets it after a
-    /// single failed read, so it does not show that a room is broken.
+    /// Rooms carry the same mark, set by `atlasctl room-refresh`, but only sites are
+    /// hidden for it.
     #[test]
     fn an_unreachable_room_stays_shown() {
         let room = IndexEntry {
