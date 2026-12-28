@@ -10017,7 +10017,97 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
 
 // --- tiny HTML helpers (no full parser; best-effort for fallback descriptions) ---
 
+/// `html` without its comments and the bodies of its scripts and styles, where
+/// `<title>` or `"description"` is not markup.
+///
+/// The gateway injects scripts ahead of the `<title>` of any page that has no
+/// explicit `<head>`, and one of them mentions `<title>` in a comment. Reading a
+/// title from there took everything up to the page's real `</title>`: more script
+/// than the model is shown in total, so the site was described, and rated for
+/// safety, from the gateway's code alone.
+fn markup_only(html: &str) -> String {
+    // ASCII only, so offsets match `html`: see `extract_tag`.
+    let lower = html.to_ascii_lowercase();
+    let find = |from: usize, what: &str| lower[from..].find(what).map(|i| from + i);
+    // Where the element's text ends: `</script-x>` does not end a script.
+    let end_of_text = |mut from: usize, end_tag: &str| {
+        while let Some(i) = find(from, end_tag) {
+            from = i + end_tag.len();
+            if !continues_tag_name(&lower[from..]) {
+                return i;
+            }
+        }
+        html.len()
+    };
+    let mut out = String::with_capacity(html.len());
+    let mut at = 0;
+    while let Some(lt) = find(at, "<") {
+        out.push_str(&html[at..lt]);
+        let after = &lower[lt + 1..];
+        if after.starts_with("!--") {
+            // From the opening dashes: `<!-->` is a whole comment.
+            at = find(lt + 2, "-->").map_or(html.len(), |i| i + 3);
+            continue;
+        }
+        if !after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!') {
+            out.push('<');
+            at = lt + 1;
+            continue;
+        }
+        let tag_end = tag_end(html, lt);
+        let is = |name: &str| {
+            after
+                .strip_prefix(name)
+                .is_some_and(|rest| !continues_tag_name(rest))
+        };
+        // The tag of a script or style goes with its body.
+        at = if is("script") {
+            end_of_text(tag_end, "</script")
+        } else if is("style") {
+            end_of_text(tag_end, "</style")
+        } else {
+            // A title holds text, so a `<script>` in it opens nothing.
+            let end = if is("title") {
+                end_of_text(tag_end, "</title")
+            } else {
+                tag_end
+            };
+            out.push_str(&html[lt..end]);
+            end
+        };
+    }
+    out.push_str(&html[at..]);
+    out
+}
+
+/// Whether a tag name goes on into `rest`, making it a longer, different name.
+fn continues_tag_name(rest: &str) -> bool {
+    !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+}
+
+/// The offset just past the `>` that closes the tag opened at `lt`, skipping any
+/// `>` inside a quoted attribute value. The end of `html` if it is never closed.
+fn tag_end(html: &str, lt: usize) -> usize {
+    let mut quote = None;
+    // Only a quote right after `=` opens a value: `<p don't>` quotes nothing.
+    let mut after_equals = false;
+    for (i, b) in html.bytes().enumerate().skip(lt + 1) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'>' => return i + 1,
+            None if after_equals && (b == b'"' || b == b'\'') => quote = Some(b),
+            None => {}
+        }
+        if !b.is_ascii_whitespace() {
+            after_equals = quote.is_none() && b == b'=';
+        }
+    }
+    html.len()
+}
+
 fn extract_tag(html: &str, open: &str, close: &str) -> Option<String> {
+    let html = &markup_only(html);
     // MUST be to_ascii_lowercase: `to_lowercase` is Unicode-aware and NOT
     // length-preserving (U+0130 'İ' is 2 bytes and lowercases to 3), so offsets
     // found in the lowercased copy would not line up with `html` and slicing it
@@ -10036,25 +10126,27 @@ fn extract_tag(html: &str, open: &str, close: &str) -> Option<String> {
 }
 
 fn extract_meta(html: &str, name: &str) -> Option<String> {
+    let html = &markup_only(html);
     // crude: find a <meta ... name/property="name" ... content="...">
     let lower = html.to_ascii_lowercase();
     let needle = format!("\"{}\"", name.to_ascii_lowercase());
     let mut idx = 0;
-    while let Some(pos) = lower[idx..].find(&needle) {
-        let abs = idx + pos;
-        // find the enclosing tag bounds
-        let tag_start = lower[..abs].rfind("<meta").unwrap_or(abs);
-        let tag_end = lower[abs..]
-            .find('>')
-            .map(|e| abs + e)
-            .unwrap_or(html.len());
-        let tag = &html[tag_start..tag_end];
-        if let Some(c) = extract_attr(tag, "content") {
+    // Tag by tag, never back from a mention of the name: a hostile page can hold
+    // hundreds of thousands of those.
+    while let Some(pos) = lower[idx..].find("<meta") {
+        let start = idx + pos;
+        let end = tag_end(html, start);
+        idx = end;
+        if continues_tag_name(&lower[start + "<meta".len()..])
+            || !lower[start..end].contains(&needle)
+        {
+            continue;
+        }
+        if let Some(c) = extract_attr(&html[start..end], "content") {
             if !c.trim().is_empty() {
                 return Some(decode_entities(c.trim()));
             }
         }
-        idx = tag_end;
     }
     None
 }
@@ -16472,6 +16564,193 @@ mod tests {
             meta("<p>no head tags at all</p>"),
             None,
             "nothing in the head means no summary, not an empty string"
+        );
+    }
+
+    /// The gateway injects its own scripts into every page it serves, ahead of the
+    /// page's `<title>` when the page has no explicit `<head>`. A comment in one of
+    /// them mentions `<title>`, and reading from there to the page's real `</title>`
+    /// gave the describer 12,000 characters of script and none of the site: seven
+    /// live listings were titled "Freenet Shell JavaScript ...".
+    #[test]
+    fn injected_gateway_scripts_never_reach_the_describer() {
+        let script = format!(
+            "<script>(function () {{\n  // Report the document's <title> to the shell via the same\n  \
+             // bridge: the tab's <title> is hardcoded.\n  \
+             var meta = '<meta name=\"description\" content=\"injected\">';\n{}}})();</script>",
+            "  window.parent.postMessage({ type: 'title' }, '*');\n".repeat(200)
+        );
+        assert!(
+            script.chars().count() > LLM_TEXT_CHARS,
+            "test premise: the script alone fills the model's view"
+        );
+        let page = |html: String| Page {
+            html,
+            text: "Big Buck Bunny, stored on Freenet".into(),
+            extra_pages: Vec::new(),
+            extra_texts: Vec::new(),
+            truncated: false,
+            rendered: true,
+        };
+
+        let titled = format!("{script}<!doctype html><title>FreenetTube</title><p>x</p>");
+        assert_eq!(
+            page(titled.clone()).text_for_classification(),
+            "FreenetTube\n\nBig Buck Bunny, stored on Freenet"
+        );
+        let fallback = describe_fallback("freenet:abc", &titled);
+        assert_eq!(fallback.title, "FreenetTube");
+        assert_eq!(fallback.snippet, "");
+
+        // The page has no title, but an inline SVG further down closes one.
+        let untitled = format!("<head>{script}</head><svg><title id='t'>logo</title></svg>");
+        assert_eq!(
+            page(untitled).text_for_classification(),
+            "Big Buck Bunny, stored on Freenet"
+        );
+    }
+
+    #[test]
+    fn head_signals_are_read_from_markup_only() {
+        let title = |html: &str| extract_tag(html, "<title>", "</title>");
+        for (html, why) in [
+            (
+                "<SCRIPT>a<b; '<title>no</title>'</SCRIPT><title>T</title>",
+                "script",
+            ),
+            (
+                "<style>/* <title>no</title> */</style><title>T</title>",
+                "style",
+            ),
+            ("<!-- <title>no</title> --><title>T</title>", "comment"),
+            (
+                "<!-- <script> --><title>T</title><script></script>",
+                "script tag in a comment",
+            ),
+            ("<!--><title>T</title><!-- -->", "a comment closed at once"),
+            ("<script-x></script-x><title>T</title>", "custom element"),
+            (
+                "<p title='a > <script>'></p><title>T</title>",
+                "script tag in an attribute",
+            ),
+            (
+                "<p don't><title>T</title><p isn't>",
+                "an apostrophe that quotes nothing",
+            ),
+            ("1 < 2 <title>T</title>", "a bare angle bracket"),
+            (
+                "<script>'</script-x><title>no</title>'</script><title>T</title>",
+                "another element's end tag in a script",
+            ),
+            (
+                "<style>/*</styles><title>no</title>*/</style><title>T</title>",
+                "another element's end tag in a style",
+            ),
+            (
+                "<script data-x='<title>no</title>'></script><title>T</title>",
+                "a title in a script's attribute",
+            ),
+            (
+                "<script src='x'></script >\u{130}<title>T</title>",
+                "spaced end tag",
+            ),
+        ] {
+            assert_eq!(title(html).as_deref(), Some("T"), "{why}: {html}");
+        }
+        assert_eq!(
+            title("<title>The <script> tag</title><p>x</p>").as_deref(),
+            Some("The <script> tag"),
+            "a title holds text, not tags"
+        );
+        assert_eq!(
+            extract_meta(
+                "<script>{\"description\": 1}</script>\
+                 <meta name=\"description\" content=\"how <script> works\">",
+                "description"
+            )
+            .as_deref(),
+            Some("how <script> works")
+        );
+        assert_eq!(
+            extract_meta(
+                "<meta name=\"author\" content=\"Ann\"><p>a \"description\"</p>",
+                "description"
+            ),
+            None,
+            "the name in body text is not a meta tag"
+        );
+        assert_eq!(
+            extract_meta(
+                "<p>\"description\"</p><metadata name=\"description\" content=\"no\">\
+                 <meta content=\"a > b\" name=\"description\">",
+                "description"
+            )
+            .as_deref(),
+            Some("a > b"),
+            "the search goes on to the real meta tag"
+        );
+        // Never closed: a browser reads the rest of the page as the script too.
+        for html in [
+            "<script><title>no</title>",
+            "<!-- <title>no</title>",
+            "<",
+            "<title",
+        ] {
+            assert_eq!(title(html), None, "{html}");
+        }
+    }
+
+    /// Page HTML is a stranger's. Looking back for the enclosing tag from every
+    /// mention of the name took time quadratic in the page: minutes at this size,
+    /// hours at `RENDER_MAX_BYTES`, with nothing to stop it.
+    #[test]
+    fn a_hostile_page_cannot_stall_the_head_signals() {
+        let many = |s: &str| s.repeat(300_000 / s.len());
+        let name = many("\"description\"");
+        for html in [
+            name.clone(),
+            format!("<meta {name}"),
+            format!("<meta a=\"{name}"),
+            format!("<meta {name}>"),
+            many("<meta a=\"description\">"),
+            many("<meta "),
+            many("<!--"),
+            many("<!-->"),
+            many("<"),
+            many("<a "),
+            many("<script></script>"),
+            format!("<script>{}", many("</script-x")),
+        ] {
+            let start = std::time::Instant::now();
+            assert_eq!(extract_meta(&html, "description"), None);
+            assert_eq!(extract_tag(&html, "<title>", "</title>"), None);
+            let took = start.elapsed();
+            // Linear is well under a second even in a debug build on a busy host.
+            assert!(took.as_secs() < 10, "{took:?} for {}...", &html[..20]);
+        }
+    }
+
+    /// How a listing described from the gateway's script is put right: the sweep
+    /// recorded a fingerprint of the script, so the site's own text is a change.
+    #[test]
+    fn a_listing_described_from_the_gateway_script_is_described_again() {
+        let script = "window.parent.postMessage({ type: 'title' }, '*');\n".repeat(200);
+        let page = Page {
+            html: format!("<script>// <title>\n{script}</script><title>Tube</title>"),
+            text: "A video stored on Freenet. ".repeat(20),
+            extra_pages: Vec::new(),
+            extra_texts: Vec::new(),
+            truncated: false,
+            rendered: true,
+        };
+        let verdict = content_verdict(
+            Some(content_print(&script)),
+            content_print(&page.text_for_classification()),
+        );
+        assert_eq!(verdict, ContentVerdict::Changed);
+        assert_eq!(
+            next_step(verdict, Some(Standing::Described), false, false),
+            Step::Describe
         );
     }
 
