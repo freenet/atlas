@@ -2,6 +2,7 @@
 //! public River rooms. The decisions live in the `atlas-rooms` crate; this file
 //! is the node I/O and the command wiring.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -12,11 +13,11 @@ use atlas_rooms::eligibility::{
     room_locator, Decision, Exclusion,
 };
 use atlas_rooms::entry::{
-    requires_listed_opt_in, stored_config_version, EXT_SUBMISSION_BASIS, ROOM_KIND,
-    SUBMISSION_OPT_IN,
+    looks_like_outage, requires_listed_opt_in, stored_config_version, FailedReads,
+    EXT_SUBMISSION_BASIS, ROOM_KIND, SUBMISSION_OPT_IN,
 };
 use atlas_rooms::entry::{Characterization, TextSource};
-use atlas_rooms::reconcile::{plan_with_promotion, Action, MintOptions};
+use atlas_rooms::reconcile::{plan, plan_unreachable, plan_with_promotion, Action, MintOptions};
 use atlas_rooms::search::{find_room, search, RoomFilter, RoomHit};
 use clap::ValueEnum;
 use ed25519_dalek::VerifyingKey;
@@ -200,23 +201,33 @@ fn floor_is_current(dir: &Path, floor: &PointerFloor) -> Result<bool> {
 fn save_floor_checked(dir: &Path, floor: &PointerFloor) -> Result<bool> {
     let _lock = lock_floor_file(dir)?;
 
-    let path = dir.join(FLOOR_FILE);
     // Refuse to overwrite a corrupt floor file (propagate load_floor errors)
     // and never regress a newer, withdrawn, or lower-hash equal-version floor.
     let existing = load_floor(dir)?;
     if floor_supersedes(&existing, floor) {
         return Ok(false);
     }
+    write_atomically(
+        dir,
+        FLOOR_FILE,
+        &serde_json::to_string_pretty(&StoredFloor::from_floor(floor))?,
+    )?;
+    Ok(true)
+}
+
+/// Replace `<dir>/<name>` durably, never leaving a partial file.
+fn write_atomically(dir: &Path, name: &str, text: &str) -> Result<()> {
+    let path = dir.join(name);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = dir.join(format!("{FLOOR_FILE}.{}.{nanos}.tmp", std::process::id()));
+    let tmp = dir.join(format!("{name}.{}.{nanos}.tmp", std::process::id()));
     let write = || -> Result<()> {
         use std::io::Write;
         let mut f =
             std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(serde_json::to_string_pretty(&StoredFloor::from_floor(floor))?.as_bytes())?;
+        f.write_all(text.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
         // Make the rename itself durable.
@@ -227,7 +238,56 @@ fn save_floor_checked(dir: &Path, floor: &PointerFloor) -> Result<bool> {
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    r.map(|()| true)
+    r
+}
+
+/// Runs of failed room reads by owner key, kept between sweeps in
+/// `<dir>/river_room_failed_reads.json`. Local bookkeeping, never published.
+/// Losing it only delays a mark, so no problem with the file fails a sweep.
+const FAILED_READS_FILE: &str = "river_room_failed_reads.json";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct StoredFailedReads {
+    reads: u32,
+    first_at: u64,
+}
+
+fn load_failed_reads(dir: &Path) -> BTreeMap<String, FailedReads> {
+    let path = dir.join(FAILED_READS_FILE);
+    let parsed = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<BTreeMap<String, StoredFailedReads>>(&text)
+            .map_err(anyhow::Error::from),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(e) => Err(e.into()),
+    };
+    match parsed {
+        Ok(m) => m
+            .into_iter()
+            .map(|(k, StoredFailedReads { reads, first_at })| (k, FailedReads { reads, first_at }))
+            .collect(),
+        Err(e) => {
+            eprintln!(
+                "warn: {}: {e:#}; counting failed room reads afresh",
+                path.display()
+            );
+            BTreeMap::new()
+        }
+    }
+}
+
+fn save_failed_reads(dir: &Path, runs: &BTreeMap<String, FailedReads>) {
+    let stored: BTreeMap<&str, StoredFailedReads> = runs
+        .iter()
+        .map(|(k, &FailedReads { reads, first_at })| {
+            (k.as_str(), StoredFailedReads { reads, first_at })
+        })
+        .collect();
+    let saved = serde_json::to_string_pretty(&stored)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| write_atomically(dir, FAILED_READS_FILE, &text));
+    if let Err(e) = saved {
+        eprintln!("warn: could not save the failed room reads: {e:#}");
+    }
 }
 
 #[cfg(test)]
@@ -602,6 +662,7 @@ fn sync_one_with_policy(
     Ok((sign_actions(dir, p)?, notes, read))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn sync_one_with_submission(
     dir: &Path,
@@ -645,7 +706,7 @@ impl std::fmt::Display for PartialRoomRefreshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} room read(s) failed (a failed read never delists, and only marks an entry unreachable once it has gone a day without a good read)",
+            "{} room read(s) failed (a failed read never delists, and an entry is marked unreachable only after a day of failed reads while most other rooms could be read)",
             self.failures
         )
     }
@@ -993,6 +1054,8 @@ where
     }
     let mut all: Vec<SignedRecord> = Vec::new();
     let mut failures = 0usize;
+    let mut proved_nothing: Vec<&VerifyingKey> = Vec::new();
+    let mut failed_reads = load_failed_reads(dir);
     for o in owners {
         let room = match read_room(*o).await {
             Ok(s) => s,
@@ -1003,20 +1066,47 @@ where
             }
         };
         let submitted = entry_is_curator_submitted(index, o);
-        let (recs, notes, _read) = sync_one_with_submission(
-            dir,
-            index,
-            o,
-            room,
-            submitted,
-            None,
-            &MintOptions::default(),
-            now,
-        )?;
-        for n in &notes {
+        let decision = decision_for_submission(o, room, submitted);
+        if matches!(decision, Decision::Excluded(Exclusion::Unverifiable(_), _)) {
+            proved_nothing.push(o);
+        } else {
+            failed_reads.remove(&owner_b58(o));
+        }
+        let p = plan(index, o, &decision, None, &MintOptions::default(), now)
+            .map_err(|e| anyhow!("{e}"))?;
+        for n in &p.notes {
             println!("{}: {n}", owner_b58(o));
         }
-        all.extend(recs);
+        all.extend(sign_actions(dir, p)?);
+    }
+    // Only now is it known whether the failures are the rooms' or our own.
+    if looks_like_outage(proved_nothing.len(), owners.len()) {
+        eprintln!(
+            "{} of {} room read(s) proved nothing, which looks like an outage here: not \
+             counted against any room",
+            proved_nothing.len(),
+            owners.len()
+        );
+    } else {
+        for o in proved_nothing {
+            let key = owner_b58(o);
+            let run = FailedReads::after_failure(failed_reads.get(&key).copied(), now);
+            let p = plan_unreachable(index, o, &run, now).map_err(|e| anyhow!("{e}"))?;
+            for n in &p.notes {
+                println!("{key}: {n}");
+            }
+            all.extend(sign_actions(dir, p)?);
+            failed_reads.insert(key, run);
+        }
+    }
+    if !dry_run {
+        let listed: BTreeSet<String> = index
+            .live_entries()
+            .filter_map(|e| owner_of_locator(&e.locator))
+            .map(|o| owner_b58(&o))
+            .collect();
+        failed_reads.retain(|k, _| listed.contains(k));
+        save_failed_reads(dir, &failed_reads);
     }
     let tombs = count_tombstones(&all);
     if tombs > delist_cap(owners.len()) && !force_delist {
@@ -2806,6 +2896,119 @@ mod tests {
             "{err_excl:#}"
         );
         let _ = params;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One bad read, or an outage of our own, must not mark a healthy room, however
+    /// old its `live` stamp. A room whose reads keep failing for a day is marked.
+    #[test]
+    fn a_refresh_marks_a_room_only_after_a_day_of_failures_that_are_its_own() {
+        use atlas_common::VerifyStatus;
+        const HOUR: u64 = 3600;
+        let dir = tmpdir("refresh-marks");
+        let (mut state, params) = index_with_keys(&dir);
+        let keys: Vec<SigningKey> = (61u8..64)
+            .map(|b| SigningKey::from_bytes(&[b; 32]))
+            .collect();
+        let vks: Vec<VerifyingKey> = keys.iter().map(|k| k.verifying_key()).collect();
+        for (sk, vk) in keys.iter().zip(&vks) {
+            let bytes = room_state(sk, 1, "Public", "Room");
+            let (recs, _, _) = sync_one(
+                &dir,
+                &state,
+                vk,
+                Some(bytes),
+                None,
+                &MintOptions::default(),
+                100,
+            )
+            .unwrap();
+            state
+                .apply_delta(
+                    &IndexDelta {
+                        key_auth: None,
+                        records: recs,
+                        apps: None,
+                    },
+                    &params,
+                )
+                .unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // One sweep in which the rooms at `down` cannot be read. Returns how many
+        // marks it published. The index itself stays as it was, so every stamp is
+        // over a week old throughout.
+        let sweep = |hour: u64, down: &[usize], dry_run: bool| -> usize {
+            let mut sent = Vec::new();
+            let _ = rt.block_on(room_refresh_with(
+                &dir,
+                &state,
+                &vks,
+                None,
+                dry_run,
+                false,
+                10 * 86_400 + hour * HOUR,
+                |o| {
+                    let i = vks.iter().position(|v| *v == o).unwrap();
+                    let read = match (down.contains(&i), i) {
+                        (false, _) => Ok(Some(room_state(&keys[i], 1, "Public", "Room"))),
+                        // Both ways a read can prove nothing.
+                        (true, 0) => Ok(None),
+                        (true, _) => Err(anyhow!("timeout")),
+                    };
+                    async move { read }
+                },
+                |recs| {
+                    sent = recs;
+                    async { Ok(()) }
+                },
+            ));
+            sent.iter()
+                .filter(|r| match &r.body {
+                    RecordBody::Live(e) => e
+                        .verified
+                        .as_ref()
+                        .is_some_and(|v| v.status.as_str() == VerifyStatus::UNREACHABLE),
+                    _ => false,
+                })
+                .count()
+        };
+        let runs = || load_failed_reads(&dir);
+
+        // An outage: all the rooms, then most of them, for two days.
+        for h in 0..24 {
+            assert_eq!(sweep(h, &[0, 1, 2], false), 0, "hour {h}");
+            assert_eq!(sweep(24 + h, &[0, 1], false), 0, "hour {}", 24 + h);
+        }
+        assert!(runs().is_empty(), "an outage counts against no room");
+
+        // One room down: marked after a day of it, not before.
+        for h in 100..124 {
+            assert_eq!(sweep(h, &[0], false), 0, "hour {h}");
+        }
+        // A dry run counts nothing.
+        let before = runs();
+        sweep(124, &[0], true);
+        assert_eq!(runs(), before);
+        assert_eq!(sweep(124, &[0], false), 1);
+
+        // A good read ends the run; an outage does not.
+        sweep(125, &[], false);
+        assert!(runs().is_empty());
+        for h in 200..212 {
+            sweep(h, &[1], false);
+        }
+        sweep(212, &[0, 1, 2], false);
+        assert_eq!(runs()[&owner_b58(&vks[1])].reads, 12);
+        assert_eq!(sweep(223, &[1], false), 0);
+        assert_eq!(sweep(224, &[1], false), 1);
+
+        // An unreadable file starts the count afresh, and does not fail the sweep.
+        std::fs::write(dir.join(FAILED_READS_FILE), "{").unwrap();
+        assert_eq!(sweep(225, &[1], false), 0);
+        assert_eq!(runs()[&owner_b58(&vks[1])].reads, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

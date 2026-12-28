@@ -11,7 +11,7 @@ use ed25519_dalek::VerifyingKey;
 use crate::eligibility::{room_locator, Decision};
 use crate::entry::{
     mark_unreachable, new_entry, next_entry_with_promotion, stored_config_version,
-    Characterization, ROOM_KIND,
+    Characterization, FailedReads, ROOM_KIND,
 };
 
 /// Options only used when a room is minted for the first time.
@@ -93,8 +93,8 @@ fn max_stored_cv(existing: &[&IndexEntry]) -> Option<u32> {
 ///   (it neither reverts a rename nor delists on an old `Private`). Equal is not
 ///   stale.
 /// - **Private / unlisted / unsupported**: delists, including any duplicates.
-/// - **Unverifiable** (undecodable state, bad signature): never delists; the
-///   entry is marked unreachable once it has gone unverified past a grace period.
+/// - **Unverifiable** (undecodable state, bad signature): changes nothing. One
+///   read is no evidence that a room is gone; see [`plan_unreachable`].
 /// - **Collision**: a live entry of a different kind (`Site`, `App`) at this
 ///   room's locator is never retitled or tombstoned by room logic; adding is
 ///   refused with an error naming it, so a curator resolves it deliberately.
@@ -206,18 +206,37 @@ pub fn plan_with_promotion(
                     }
                 }
             } else {
-                // Unverifiable: change nothing authoritative.
-                if let Some(first) = existing.first() {
-                    match mark_unreachable(first, now)? {
-                        Some(e) => {
-                            notes.push(format!("mark {:?} unreachable ({why})", e.title));
-                            actions.push(Action::Update(Box::new(e)));
-                        }
-                        None => notes.push(format!("read failed, entry left as is ({why})")),
-                    }
-                }
+                notes.push(format!("read failed, entry left as is ({why})"));
             }
         }
     }
     Ok(Plan { actions, notes })
+}
+
+/// Mark `owner`'s canonical entry unreachable, after the run of failed reads
+/// `failed`. Plans nothing if the run is too short, or the entry is already
+/// marked or was verified live recently. Never delists.
+pub fn plan_unreachable(
+    state: &IndexState,
+    owner: &VerifyingKey,
+    failed: &FailedReads,
+    now: u64,
+) -> Result<Plan, String> {
+    let mut plan = Plan {
+        actions: Vec::new(),
+        notes: Vec::new(),
+    };
+    if !failed.proves_unreachable(now) {
+        return Ok(plan);
+    }
+    if let Some(first) = live_for(state, owner).first() {
+        if let Some(e) = mark_unreachable(first, now)? {
+            plan.notes.push(format!(
+                "mark {:?} unreachable ({} failed reads in a row)",
+                e.title, failed.reads
+            ));
+            plan.actions.push(Action::Update(Box::new(e)));
+        }
+    }
+    Ok(plan)
 }

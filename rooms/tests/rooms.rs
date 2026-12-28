@@ -719,22 +719,39 @@ fn duplicates_collapse_to_one_canonical_subject() {
 }
 
 #[test]
-fn an_unverifiable_read_marks_unreachable_once_after_the_grace_and_never_delists() {
-    use atlas_rooms::entry::UNREACHABLE_GRACE_SECS as GRACE;
+fn only_a_long_run_of_failed_reads_marks_a_room_and_never_delists_it() {
+    use atlas_rooms::entry::{FailedReads, UNREACHABLE_GRACE_SECS as GRACE, UNREACHABLE_READS};
+    use atlas_rooms::reconcile::plan_unreachable;
     let mut idx = index();
     let sk = key();
+    let vk = sk.verifying_key();
     let p = plan_for(&idx, &sk, &public_room(&sk, 1, "Room", None), None, 100);
     apply(&mut idx, p);
 
-    // Inside the grace period one bad read changes nothing, so a flaky node
-    // cannot make a sweep publish an update per room.
+    // One bad read changes nothing, however long ago the room was last verified.
     let impostor = public_room(&key(), 9, "Evil", None);
-    let p = plan_for(&idx, &sk, &impostor, None, 200);
+    let t = 100 + 30 * GRACE;
+    let p = plan_for(&idx, &sk, &impostor, None, t);
     assert!(p.actions.is_empty(), "{:?}", p.notes);
 
-    // Past it, the entry is marked unreachable (and keeps its title).
-    let t = 100 + GRACE + 1;
-    let p = plan_for(&idx, &sk, &impostor, None, t);
+    // Nor does a run that is too short, in reads or in time.
+    let run = |reads: u32| {
+        (1..reads).fold(FailedReads::after_failure(None, t), |r, i| {
+            FailedReads::after_failure(Some(r), t + u64::from(i))
+        })
+    };
+    for (reads, now) in [
+        (UNREACHABLE_READS - 1, t + GRACE),
+        (UNREACHABLE_READS, t + GRACE - 1),
+    ] {
+        let p = plan_unreachable(&idx.state, &vk, &run(reads), now).unwrap();
+        assert!(p.actions.is_empty(), "{:?}", p.notes);
+    }
+
+    // Past both, the entry is marked unreachable (and keeps its title).
+    let long = run(UNREACHABLE_READS);
+    let t = t + GRACE;
+    let p = plan_unreachable(&idx.state, &vk, &long, t).unwrap();
     assert!(matches!(p.actions.as_slice(), [Action::Update(_)]));
     apply(&mut idx, p);
     let e = &live_rooms(&idx)[0];
@@ -744,8 +761,8 @@ fn an_unverifiable_read_marks_unreachable_once_after_the_grace_and_never_delists
     );
     assert_eq!(e.title, "Room", "the entry itself is untouched");
 
-    // A second failure does not churn another version.
-    let p = plan_for(&idx, &sk, b"junk", None, t + 10);
+    // Another failure does not churn another version.
+    let p = plan_unreachable(&idx.state, &vk, &long, t + 10).unwrap();
     assert!(p.actions.is_empty(), "{:?}", p.notes);
 
     // Recovery: a good read flips it back to live with a version bump.
@@ -1329,13 +1346,39 @@ fn an_entry_without_a_stored_version_still_refreshes() {
 }
 
 #[test]
+fn sweeps_that_mostly_fail_look_like_an_outage() {
+    use atlas_rooms::entry::looks_like_outage;
+    for (failed, swept, outage) in [
+        (0, 0, false),
+        (0, 1, false),
+        (1, 1, true),
+        (1, 2, false),
+        (2, 3, true),
+        (3, 6, false),
+        (6, 6, true),
+    ] {
+        assert_eq!(looks_like_outage(failed, swept), outage, "{failed}/{swept}");
+    }
+}
+
+#[test]
 fn only_the_canonical_duplicate_is_marked_unreachable() {
-    use atlas_rooms::entry::UNREACHABLE_GRACE_SECS as GRACE;
+    use atlas_rooms::entry::{FailedReads, UNREACHABLE_GRACE_SECS as GRACE};
     let mut idx = index();
     let sk = key();
     put_entry(&mut idx, room_entry_at(&sk, 1, 1, 10));
     put_entry(&mut idx, room_entry_at(&sk, 1, 4, 20));
-    let p = plan_for(&idx, &sk, b"junk", None, 20 + GRACE + 1);
+    let run = FailedReads {
+        reads: 100,
+        first_at: 20,
+    };
+    let p = atlas_rooms::reconcile::plan_unreachable(
+        &idx.state,
+        &sk.verifying_key(),
+        &run,
+        20 + GRACE + 1,
+    )
+    .unwrap();
     assert_eq!(p.actions.len(), 1, "{:?}", p.notes);
     match &p.actions[0] {
         Action::Update(e) => assert_eq!(e.version, 5, "the canonical (v4) entry is the one marked"),

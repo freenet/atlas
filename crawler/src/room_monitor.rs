@@ -50,7 +50,7 @@ pub(crate) const DEFAULT_ROOM_MONITOR_INTERVAL_SECS: u64 = 3_600;
 /// How long partial chunk-verification progress is retained before expiring (7 days).
 const ROOM_PROGRESS_TTL_SECS: u64 = 7 * 86_400;
 
-/// Consecutive content-dependent LLM failures (`LlmFailure::AboutText`,
+/// Consecutive content-dependent LLM failures (`LlmFailure::Refused`, `LlmFailure::AboutText`,
 /// `LlmFailure::Unsure`, or missing safety assessment) on the exact same room
 /// fingerprint before the monitor stops billing, flags the room for curator
 /// review, and stops vouching its links until its content changes.
@@ -1923,7 +1923,7 @@ where
                                 monitor.record_attempted(&e.locator, now);
                                 summary.inconclusive += 1;
                             }
-                            LlmFailure::AboutText | LlmFailure::Unsure => {
+                            LlmFailure::Refused | LlmFailure::AboutText | LlmFailure::Unsure => {
                                 let next_count =
                                     monitor.next_content_failure_count(&e.locator, &current_fp);
                                 if next_count >= MAX_ROOM_CONTENT_FAILURES {
