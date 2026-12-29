@@ -123,10 +123,43 @@ expect "a deleted record left its app_id behind" fail "different number of app_i
 
 from "$BASE"; registry_start; record app.a 3 a.wasm; record app.b 2 b.wasm
 awk '/^\[\[record\]\]/ && ++n == 2 { $0 = "  " $0 } { print }' pointer-records.toml > t && mv t pointer-records.toml
-expect "an indented record header hides a record" fail "different number of app_id lines" "$BASE" "$(commit x)"
+expect "an indented record header hides a record" fail "line(s) the pointer scripts do not read" "$BASE" "$(commit x)"
 
 from "$BASE"; record app.a 4 a.wasm
 expect "two records for one app" fail "more than one record" "$BASE" "$(commit x)"
+
+# A NEW record in valid TOML that the reader does not see must be refused, not
+# passed over: it would never be checked, signed or published. Each case adds
+# app.c to a registry that is otherwise fine and rewrites only the added lines.
+# hidden NAME SED_SCRIPT
+hidden() {
+    local kept
+    from "$BASE"
+    kept="$(wc -l < pointer-records.toml)"
+    echo three > c.wasm; record app.c 1 c.wasm
+    sed -i -E "$((kept + 1)),\$ { $2 }" pointer-records.toml
+    expect "a new record is hidden: $1" fail "line(s) the pointer scripts do not read" \
+        "$BASE" "$(commit x)"
+}
+hidden "the whole block is indented" 's/^(.)/  \1/'
+hidden "the whole block is indented with tabs" 's/^(.)/\t\1/'
+hidden "spaces in the header, fields indented" 's/^([a-z])/  \1/; s/^\[\[record\]\]/[[ record ]]/'
+hidden "quoted header, fields indented" 's/^([a-z])/  \1/; s/^\[\[record\]\]/[["record"]]/'
+hidden "quoted keys" 's/^([a-z_]+) =/"\1" =/; s/^\[\[record\]\]/[[ record ]]/'
+
+# Not indented, and shaped like a field, but its value is not one the reader knows.
+from "$BASE"; registry_start; echo 'record = [{ app_id = "app.c" }]' >> pointer-records.toml
+record app.a 3 a.wasm; record app.b 3 b.wasm
+expect "records in an inline array" fail "line(s) the pointer scripts do not read" "$BASE" "$(commit x)"
+
+from "$BASE"; sed -i '/^version = /s/^/  /' pointer-records.toml
+expect "an indented field" fail "line(s) the pointer scripts do not read" "$BASE" "$(commit x)"
+
+# What the reader does handle must still pass, including a header in a comment.
+from "$BASE"
+sed -i -E 's/^\[\[record\]\]/&  # a comment/; s/^version = (.*)/version=\1\t# [[record]]/' pointer-records.toml
+printf '   \n  # an indented comment, [[record]]\n#[[record]]\n' >> pointer-records.toml
+expect "comments, blank lines and spacing" pass "All 2 pointer record(s)" "$BASE" "$(commit x)"
 
 # A base record without a version or state cannot show that the version moved.
 from "$BASE"; sed -i '/^version = /d' pointer-records.toml; NO_VERSION="$(commit 'versions lost')"
