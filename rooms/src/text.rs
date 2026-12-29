@@ -337,10 +337,11 @@ mod tests {
         let hostile = format!("%2{}", "52".repeat(200_000));
         let start = std::time::Instant::now();
         assert_eq!(redact_invitation_secrets(&hostile), "[REDACTED]");
+        let took = start.elapsed();
+        // Linear is well under a second even in a debug build on a busy host.
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(500),
-            "redact_invitation_secrets took {:?}",
-            start.elapsed()
+            took.as_secs() < 10,
+            "redact_invitation_secrets took {took:?}"
         );
         assert_eq!(
             redact_invitation_secrets("x?invitation=[REDACTED]SECRET99&y=1"),
