@@ -15,7 +15,7 @@
 set -euo pipefail
 
 SCRIPTS="$(cd "$(dirname "$0")/.." && pwd)"
-GATE="${POINTER_GATE_SCRIPT:-$SCRIPTS/check-pointer-freshness.sh}"
+GATE="$(realpath "${POINTER_GATE_SCRIPT:-$SCRIPTS/check-pointer-freshness.sh}")"
 
 # Missing tools are a failure, never a skip: a test that quietly does not run
 # is how the bug these cases cover went unnoticed.
@@ -43,6 +43,7 @@ cd "$REPO"
 mkdir scripts
 cp "$GATE" scripts/check-pointer-freshness.sh
 cp "$SCRIPTS/pointer-toml-lib.sh" scripts/
+chmod +x scripts/check-pointer-freshness.sh
 printf '%s\n' "$VK" > FREENET.md
 
 # registry_start; record APP VERSION WASM_FILE ...: write pointer-records.toml.
@@ -116,16 +117,46 @@ from "$BASE"; echo three > c.wasm; record app.c 1 c.wasm
 ADDED="$(commit 'app.c added')"
 expect "a record was added" pass "All 3 pointer record(s)" "$BASE" "$ADDED"
 
-# A base record without a version cannot show that the version moved.
+# One app_id per record, no app_id twice.
+from "$BASE"; registry_start; record app.a 3 a.wasm; echo 'app_id = "app.b"' >> pointer-records.toml
+expect "a deleted record left its app_id behind" fail "different number of app_id lines" "$BASE" "$(commit x)"
+
+from "$BASE"; registry_start; record app.a 3 a.wasm; record app.b 2 b.wasm
+awk '/^\[\[record\]\]/ && ++n == 2 { $0 = "  " $0 } { print }' pointer-records.toml > t && mv t pointer-records.toml
+expect "an indented record header hides a record" fail "different number of app_id lines" "$BASE" "$(commit x)"
+
+from "$BASE"; record app.a 4 a.wasm
+expect "two records for one app" fail "more than one record" "$BASE" "$(commit x)"
+
+# A base record without a version or state cannot show that the version moved.
 from "$BASE"; sed -i '/^version = /d' pointer-records.toml; NO_VERSION="$(commit 'versions lost')"
 echo new > a.wasm; registry_start; record app.a 4 a.wasm; record app.b 3 b.wasm
 expect "the base record has no version" fail "version did not increase" "$NO_VERSION" "$(commit x)"
+
+from "$BASE"; sed -i '/^state = /d' pointer-records.toml; NO_STATE="$(commit 'states lost')"
+registry_start; record app.a 3 a.wasm; record app.b 3 b.wasm
+expect "the base record has no state" fail "version did not increase" "$NO_STATE" "$(commit x)"
 
 # The PR's base SHA is the tip of main, which may be ahead of the commit the PR
 # forked from. What main gained since then is not something the PR removed.
 from "$BASE"; echo unrelated > README; OLDER_PR="$(commit 'unrelated change')"
 expect "main added a record after the PR forked" pass "All 2 pointer record(s)" "$ADDED" "$OLDER_PR"
 expect "main re-signed a record after the PR forked" pass "All 2 pointer record(s)" "$ADVANCED" "$OLDER_PR"
+
+# Two merge bases: main and the PR each merged the other's first commit, and the
+# PR's merge dropped what main had changed.
+from "$BASE"; echo unrelated > OTHER; PR1="$(commit 'PR, first commit')"
+from "$ADVANCED"; git merge -q --no-edit "$PR1"; MAIN2="$(git rev-parse HEAD)"
+from "$PR1"; git merge -q --no-edit -s ours "$ADVANCED"; PR2="$(git rev-parse HEAD)"
+expect "more than one merge base" fail "more than one merge base" "$MAIN2" "$PR2"
+
+git checkout -q --orphan unrelated "$BASE"; ORPHAN="$(commit 'no parent')"
+expect "no common ancestor" fail "no common ancestor" "$BASE" "$ORPHAN"
+
+# On a PR the working tree is a merge commit, not the head: it must not be read.
+from "$BASE"; rm pointer-records.toml FREENET.md a.wasm
+expect "the working tree is not read" pass "All 2 pointer record(s)" "$BASE" "$BASE"
+git reset -q --hard
 
 # An unreadable base must fail, not read as "nothing to compare".
 expect "the base commit does not exist" fail "is not readable" \

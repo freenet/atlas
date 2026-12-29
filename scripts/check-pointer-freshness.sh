@@ -31,8 +31,8 @@
 # In CI mode it also checks that no record present when the PR forked is gone.
 #
 # Usage:
-#   scripts/check-pointer-freshness.sh                         # HEAD vs working tree
-#   scripts/check-pointer-freshness.sh --ci BASE_SHA HEAD_SHA  # CI mode
+#   scripts/check-pointer-freshness.sh                         # checks 1 and 2 on the working tree
+#   scripts/check-pointer-freshness.sh --ci BASE_SHA HEAD_SHA  # everything, on commits only
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -94,7 +94,7 @@ elif [ -n "${1:-}" ]; then
     die "unknown argument '$1' (expected nothing, or --ci BASE_SHA HEAD_SHA)"
 fi
 
-[ -f "$TOML_PATH" ] || die "$TOML_PATH not found"
+[ "$MODE" = "ci" ] || [ -f "$TOML_PATH" ] || die "$TOML_PATH not found"
 
 # ------------------------------------------------- read ONE tree, not two
 #
@@ -130,8 +130,13 @@ if [ "$MODE" = "ci" ]; then
     echo "== reading the registry and FREENET.md from head ($HEAD_SHA) =="
 
     git cat-file -e "$BASE_SHA^{commit}" || die "base commit $BASE_SHA is not readable"
-    FORK_SHA="$(git merge-base "$BASE_SHA" "$HEAD_SHA")" \
+    FORK_SHA="$(git merge-base --all "$BASE_SHA" "$HEAD_SHA")" \
         || die "no common ancestor of base ($BASE_SHA) and head ($HEAD_SHA)"
+    # Two branches merged into each other can have several. Comparing with only
+    # one of them could miss a change made since another.
+    [ "$(wc -l <<<"$FORK_SHA")" -eq 1 ] \
+        || die "this branch has more than one merge base with its base branch, so there
+  is no single registry to compare with. Merge the base branch into it."
     LISTED="$(git ls-tree --name-only "$FORK_SHA" -- "$TOML_REL")" \
         || die "cannot list the files at $FORK_SHA"
     if [ -n "$LISTED" ]; then
@@ -162,7 +167,7 @@ AUTHOR_VK="$(top_level_field author_verifying_key)"
 # to catch. It failed OPEN on exactly its own subject matter: a key shortened in
 # this file alone still read as "present in FREENET.md".
 echo "== author key =="
-if ! grep -qxF "$AUTHOR_VK" "$FREENET_MD"; then
+if ! grep -qxF -- "$AUTHOR_VK" "$FREENET_MD"; then
     echo "FAILED: $TOML_PATH publishes author_verifying_key"
     echo "  $AUTHOR_VK"
     echo "but $FREENET_MD does not carry that value on a line of its own."
@@ -181,6 +186,17 @@ echo ""
 
 N="$(record_count)"
 [ "$N" -gt 0 ] || die "no [[record]] blocks in $TOML_PATH"
+
+# Exactly one app_id per record, and no app_id twice. The deleted-record check
+# reads every app_id line, while the per-record checks read only the blocks
+# counted in N. An app_id outside those blocks (say, under an indented
+# `[[record]]`) would satisfy the first without ever reaching the second. Two
+# records for one app are two claims about a single address.
+[ "$(app_ids_in "$TOML_PATH" | wc -l)" -eq "$N" ] \
+    || die "$TOML_PATH has $N [[record]] blocks but a different number of app_id lines.
+  Each record needs exactly one, and neither line may be indented."
+DUPLICATES="$(app_ids_in "$TOML_PATH" | sort | uniq -d)"
+[ -z "$DUPLICATES" ] || die "more than one record in $TOML_PATH for: $DUPLICATES"
 
 FAILED=0
 
@@ -203,14 +219,13 @@ if [ -n "$BASE_TOML" ]; then
     # `river.room-contract` is still present. A rename is exactly the
     # deletion this check exists to catch, so that is the one input that
     # must not slip through.
-    HEAD_APPS="$(mktemp)"
+    HEAD_APPS="$HEAD_TREE/head-apps"
     app_ids_in "$TOML_PATH" > "$HEAD_APPS"
     MISSING=""
     while IFS= read -r base_app; do
         [ -z "$base_app" ] && continue
-        grep -qxF "$base_app" "$HEAD_APPS" || MISSING="$MISSING $base_app"
+        grep -qxF -- "$base_app" "$HEAD_APPS" || MISSING="$MISSING $base_app"
     done < <(app_ids_in "$BASE_TOML")
-    rm -f "$HEAD_APPS"
     if [ -n "$MISSING" ]; then
         echo "FAILED: a pointer record present when this branch forked is GONE at head:"
         for m in $MISSING; do echo "    $m"; done
