@@ -189,12 +189,12 @@ N="$(record_count)"
 
 # Exactly one app_id per record, and no app_id twice. The deleted-record check
 # reads every app_id line, while the per-record checks read only the blocks
-# counted in N. An app_id outside those blocks (say, under an indented
-# `[[record]]`) would satisfy the first without ever reaching the second. Two
-# records for one app are two claims about a single address.
+# counted in N. An app_id outside those blocks, or a second one inside a block,
+# would satisfy the first without ever reaching the second. Two records for one
+# app are two claims about a single address.
 [ "$(app_ids_in "$TOML_PATH" | wc -l)" -eq "$N" ] \
     || die "$TOML_PATH has $N [[record]] blocks but a different number of app_id lines.
-  Each record needs exactly one, and neither line may be indented."
+  Each record needs exactly one."
 DUPLICATES="$(app_ids_in "$TOML_PATH" | sort | uniq -d)"
 [ -z "$DUPLICATES" ] || die "more than one record in $TOML_PATH for: $DUPLICATES"
 
