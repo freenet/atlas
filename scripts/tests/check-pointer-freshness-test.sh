@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests for scripts/check-pointer-freshness.sh --ci, the comparison of a PR
-# against its base commit.
+# against its base commit, and for sign-pointer-records.sh on the same files.
 #
 # Each case is a pair of commits in a throwaway repository, with records signed
 # by a key minted here, so no real key is needed. Every rejection is matched on
@@ -19,7 +19,7 @@ GATE="$(realpath "${POINTER_GATE_SCRIPT:-$SCRIPTS/check-pointer-freshness.sh}")"
 
 # Missing tools are a failure, never a skip: a test that quietly does not run
 # is how the bug these cases cover went unnoticed.
-for tool in b3sum pointer-record openssl xxd git; do
+for tool in b3sum pointer-record openssl xxd git python3; do
     command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: $tool not found" >&2; exit 1; }
 done
 
@@ -34,7 +34,8 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 # The raw 32-byte seed and public key are the tail of their DER encodings.
 openssl genpkey -algorithm ed25519 -outform DER -out "$WORK/key.der" 2>/dev/null
-SEED="$(tail -c 32 "$WORK/key.der" | xxd -p -c 64)"
+(umask 077; tail -c 32 "$WORK/key.der" > "$WORK/seed")
+SEED="$(xxd -p -c 64 "$WORK/seed")"
 VK="$(openssl pkey -inform DER -in "$WORK/key.der" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
 
 REPO="$WORK/repo"
@@ -42,7 +43,7 @@ git init -q -b main "$REPO"
 cd "$REPO"
 mkdir scripts
 cp "$GATE" scripts/check-pointer-freshness.sh
-cp "$SCRIPTS/pointer-toml-lib.sh" scripts/
+cp "$SCRIPTS/pointer-toml-lib.sh" "$SCRIPTS/sign-pointer-records.sh" scripts/
 chmod +x scripts/check-pointer-freshness.sh
 printf '%s\n' "$VK" > FREENET.md
 
@@ -69,10 +70,9 @@ commit() { git add -A; git commit -q --allow-empty -m "$1"; git rev-parse HEAD; 
 from() { git checkout -q --detach "$1"; }
 
 FAILURES=0
-# expect NAME pass|fail EXPECTED_TEXT BASE HEAD
-expect() {
-    local got=pass out
-    out="$(./scripts/check-pointer-freshness.sh --ci "$4" "$5" 2>&1)" || got=fail
+# report NAME pass|fail EXPECTED_TEXT GOT OUTPUT
+report() {
+    local got="$4" out="$5"
     if [ "$got" = "$2" ] && grep -qF -- "$3" <<<"$out"; then
         echo "ok    $1"
     else
@@ -80,6 +80,13 @@ expect() {
         printf '%s\n' "$out" | tail -n 15 | sed 's/^/        /'
         FAILURES=$((FAILURES + 1))
     fi
+}
+
+# expect NAME pass|fail EXPECTED_TEXT BASE HEAD
+expect() {
+    local got=pass out
+    out="$(./scripts/check-pointer-freshness.sh --ci "$4" "$5" 2>&1)" || got=fail
+    report "$1" "$2" "$3" "$got" "$out"
 }
 
 # ---------------------------------------------------------------------- cases
@@ -144,6 +151,7 @@ hidden() {
 hidden "the whole block is indented" 's/^(.)/  \1/'
 hidden "the whole block is indented with tabs" 's/^(.)/\t\1/'
 hidden "spaces in the header, fields indented" 's/^([a-z])/  \1/; s/^\[\[record\]\]/[[ record ]]/'
+hidden "spaces in the header only" 's/^\[\[record\]\]/[[ record ]]/'
 hidden "quoted header, fields indented" 's/^([a-z])/  \1/; s/^\[\[record\]\]/[["record"]]/'
 hidden "quoted keys" 's/^([a-z_]+) =/"\1" =/; s/^\[\[record\]\]/[[ record ]]/'
 
@@ -155,11 +163,32 @@ expect "records in an inline array" fail "line(s) the pointer scripts do not rea
 from "$BASE"; sed -i '/^version = /s/^/  /' pointer-records.toml
 expect "an indented field" fail "line(s) the pointer scripts do not read" "$BASE" "$(commit x)"
 
+from "$BASE"; sed -i 's/^app_id = "app.b"/app_id = "app\\u002eb"/' pointer-records.toml
+expect "an escape in a string" fail "line(s) the pointer scripts do not read" "$BASE" "$(commit x)"
+
 # What the reader does handle must still pass, including a header in a comment.
 from "$BASE"
 sed -i -E 's/^\[\[record\]\]/&  # a comment/; s/^version = (.*)/version=\1\t# [[record]]/' pointer-records.toml
 printf '   \n  # an indented comment, [[record]]\n#[[record]]\n' >> pointer-records.toml
 expect "comments, blank lines and spacing" pass "All 2 pointer record(s)" "$BASE" "$(commit x)"
+
+# The signer rewrites the file with its own code, which must find the same
+# records. It runs the gate itself at the end, against the working tree.
+# expect_sign NAME pass|fail EXPECTED_TEXT
+expect_sign() {
+    local got=pass out
+    out="$(ATLAS_POINTER_KEY_FILE="$WORK/seed" ./scripts/sign-pointer-records.sh 2>&1)" || got=fail
+    report "$1" "$2" "$3" "$got" "$out"
+}
+from "$BASE"; echo new > a.wasm
+sed -i -E 's/^app_id = .*/&  # a comment\n# [[record]]/; s/^version = .*/&  # [[record]]/' pointer-records.toml
+expect_sign "the signer reads past comments" pass "All 2 pointer record(s)"
+expect "and raised the version" pass "version advanced 3 -> 4" "$BASE" "$(commit x)"
+
+from "$BASE"; echo three > c.wasm; record app.c 1 c.wasm
+sed -i 's/^app_id = "app.c"/  &/' pointer-records.toml
+expect_sign "the signer refuses a line it does not read" fail "line(s) the pointer scripts do not read"
+git reset -q --hard
 
 # A base record without a version or state cannot show that the version moved.
 from "$BASE"; sed -i '/^version = /d' pointer-records.toml; NO_VERSION="$(commit 'versions lost')"

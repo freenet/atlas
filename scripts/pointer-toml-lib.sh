@@ -26,8 +26,7 @@
 # leading indentation, `[[ record ]]`, quoted keys, multi-line values, arrays or
 # inline tables. Every pattern anchors `[[record]]` and the key at column zero,
 # which is what stops a mention of either inside a comment from contributing a
-# phantom record or field. The header of pointer-records.toml contains exactly
-# such a mention.
+# phantom record or field.
 #
 # Skipping such a line would fail OPEN: a record whose header is not recognised
 # is not counted, so it is never checked, signed or published, and everything
@@ -44,21 +43,23 @@
 # A list of what is allowed rather than of what is not, because TOML has more
 # ways to spell a record than anyone will think to forbid. Allowed: blank lines,
 # comments (indented or not), `[[record]]`, and `key = "string"` or
-# `key = integer` starting at column zero.
+# `key = integer` starting at column zero. A string may not contain a backslash,
+# because the reader does not decode escapes. CRLF line endings are refused too.
 pointer_check_layout() {
     local bad
     bad="$(awk '
         /^[ \t]*(#.*)?$/ { next }
         /^\[\[record\]\][ \t]*(#.*)?$/ { next }
         /^[a-z_]+[ \t]*=[ \t]*("[^"\\]*"|[0-9]+)[ \t]*(#.*)?$/ { next }
-        { print "    line " NR ": " $0 }
+        { sub(/\r$/, " (ends in a carriage return)"); print "    line " NR ": " $0 }
     ' "$1")" || return 1
     [ -z "$bad" ] && return 0
     echo "ERROR: $1 has line(s) the pointer scripts do not read:" >&2
     printf '%s\n' "$bad" >&2
     echo "       They may be valid TOML, but a record written this way would never be" >&2
     echo "       checked, signed or published. Write each header as [[record]] and each" >&2
-    echo "       field as key = \"string\" or key = integer, on one line, not indented." >&2
+    echo "       field as key = \"string\" or key = integer, on one line, not indented. Key" >&2
+    echo "       names are lowercase letters and _, and strings have no backslash." >&2
     return 1
 }
 
