@@ -24,9 +24,11 @@
 #   2. The 100-byte `state` VERIFIES under the author key in FREENET.md, and
 #      carries that same code_hash and version. Catches a hand-edited hash that
 #      left its signature behind, which check 1 alone would accept.
-#   3. version strictly increased if the record changed since the base commit.
+#   3. version strictly increased if the record changed since the PR forked.
 #      A repeat version is a silent no-op on the network: the contract treats a
 #      stale update as success on purpose, so nothing downstream would tell us.
+#
+# In CI mode it also checks that no record present when the PR forked is gone.
 #
 # Usage:
 #   scripts/check-pointer-freshness.sh                         # HEAD vs working tree
@@ -35,6 +37,9 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOML_PATH="pointer-records.toml"
+# The path inside the repository, for `git show <commit>:<path>`. In CI mode
+# TOML_PATH is re-pointed at a temp file, which no commit contains.
+TOML_REL="$TOML_PATH"
 FREENET_MD="FREENET.md"
 
 # The signing/verifying tool, pinned by revision. Pinned rather than floating for
@@ -101,9 +106,18 @@ fi
 # forked, the merged registry (correctly carrying base's new record) is checked
 # against head's OLD WASM and fails as stale, on a PR that is actually fine.
 #
-# So in CI mode every head-side file is materialized from $HEAD_SHA. Base-side
-# reads already used `git show`. This mirrors check-migration.sh, which reads
-# both sides through git and never touches the working tree.
+# So in CI mode both sides are materialized through git, and the working tree is
+# never read.
+#
+# The base side is the commit the PR FORKED from, not $BASE_SHA itself. That is
+# the tip of the base branch, and may be ahead of the fork: a record added or
+# re-signed there in the meantime would read as one this PR deleted or rolled
+# back.
+#
+# Only a registry that genuinely does not exist at the fork may skip the
+# comparison. Every other failure to read it is fatal, because skipping looks
+# exactly like passing.
+BASE_TOML=""
 if [ "$MODE" = "ci" ]; then
     HEAD_TREE="$(mktemp -d)"
     trap 'rm -rf "$HEAD_TREE"' EXIT
@@ -114,6 +128,20 @@ if [ "$MODE" = "ci" ]; then
     TOML_PATH="$HEAD_TREE/$(basename "$TOML_PATH")"
     FREENET_MD="$HEAD_TREE/$(basename "$FREENET_MD")"
     echo "== reading the registry and FREENET.md from head ($HEAD_SHA) =="
+
+    git cat-file -e "$BASE_SHA^{commit}" || die "base commit $BASE_SHA is not readable"
+    FORK_SHA="$(git merge-base "$BASE_SHA" "$HEAD_SHA")" \
+        || die "no common ancestor of base ($BASE_SHA) and head ($HEAD_SHA)"
+    LISTED="$(git ls-tree --name-only "$FORK_SHA" -- "$TOML_REL")" \
+        || die "cannot list the files at $FORK_SHA"
+    if [ -n "$LISTED" ]; then
+        BASE_TOML="$HEAD_TREE/base-$TOML_REL"
+        git show "$FORK_SHA:$TOML_REL" > "$BASE_TOML" \
+            || die "cannot read $TOML_REL at $FORK_SHA"
+        echo "== comparing with the registry where this branch forked ($FORK_SHA) =="
+    else
+        echo "== no $TOML_REL at the base ($FORK_SHA): nothing to compare with =="
+    fi
     echo ""
 fi
 
@@ -167,38 +195,34 @@ FAILED=0
 # Adding a record is fine. Removing one is a deliberate act with consequences
 # for anyone already resolving it, so it must be visible in review rather than
 # silent.
-if [ "$MODE" = "ci" ]; then
-    BASE_TOML_ALL="$(mktemp)"
-    if git show "$BASE_SHA:$TOML_PATH" > "$BASE_TOML_ALL" 2>/dev/null; then
-        # Compared as exact STRINGS via `grep -qxF` against the head file's
-        # extracted app_id list — never by interpolating the app_id into a
-        # regex. Both real app_ids contain a `.`, which is a regex wildcard, so
-        # an `-E` match would have accepted `riverXroom-contract` as proof that
-        # `river.room-contract` is still present. A rename is exactly the
-        # deletion this check exists to catch, so that is the one input that
-        # must not slip through.
-        HEAD_APPS="$(mktemp)"
-        app_ids_in "$TOML_PATH" > "$HEAD_APPS"
-        MISSING=""
-        while IFS= read -r base_app; do
-            [ -z "$base_app" ] && continue
-            grep -qxF "$base_app" "$HEAD_APPS" || MISSING="$MISSING $base_app"
-        done < <(app_ids_in "$BASE_TOML_ALL")
-        rm -f "$HEAD_APPS"
-        if [ -n "$MISSING" ]; then
-            echo "FAILED: a pointer record present at the base commit is GONE at head:"
-            for m in $MISSING; do echo "    $m"; done
-            echo ""
-            echo "The address that record published stays live on the network and keeps"
-            echo "answering with the last code hash it was given. Deleting the record here"
-            echo "only stops us maintaining it — it does not retract it."
-            echo ""
-            echo "If retiring a pointer is genuinely intended, that is a withdrawal and"
-            echo "needs doing on the network, not by deleting a line."
-            exit 1
-        fi
+if [ -n "$BASE_TOML" ]; then
+    # Compared as exact STRINGS via `grep -qxF` against the head file's
+    # extracted app_id list — never by interpolating the app_id into a
+    # regex. Both real app_ids contain a `.`, which is a regex wildcard, so
+    # an `-E` match would have accepted `riverXroom-contract` as proof that
+    # `river.room-contract` is still present. A rename is exactly the
+    # deletion this check exists to catch, so that is the one input that
+    # must not slip through.
+    HEAD_APPS="$(mktemp)"
+    app_ids_in "$TOML_PATH" > "$HEAD_APPS"
+    MISSING=""
+    while IFS= read -r base_app; do
+        [ -z "$base_app" ] && continue
+        grep -qxF "$base_app" "$HEAD_APPS" || MISSING="$MISSING $base_app"
+    done < <(app_ids_in "$BASE_TOML")
+    rm -f "$HEAD_APPS"
+    if [ -n "$MISSING" ]; then
+        echo "FAILED: a pointer record present when this branch forked is GONE at head:"
+        for m in $MISSING; do echo "    $m"; done
+        echo ""
+        echo "The address that record published stays live on the network and keeps"
+        echo "answering with the last code hash it was given. Deleting the record here"
+        echo "only stops us maintaining it — it does not retract it."
+        echo ""
+        echo "If retiring a pointer is genuinely intended, that is a withdrawal and"
+        echo "needs doing on the network, not by deleting a line."
+        exit 1
     fi
-    rm -f "$BASE_TOML_ALL"
 fi
 for i in $(seq 1 "$N"); do
     APP_ID="$(field_of_record "$i" app_id)"
@@ -265,35 +289,29 @@ for i in $(seq 1 "$N"); do
     # A republish at an already-used version is a no-op SUCCESS on the network —
     # the contract refuses to error on a stale update by design, so nothing
     # downstream would ever tell us the release was ignored.
-    if [ "$MODE" = "ci" ]; then
-        BASE_TOML="$(mktemp)"
-        if git show "$BASE_SHA:$TOML_PATH" > "$BASE_TOML" 2>/dev/null; then
-            # Looked up BY app_id. An index-matched lookup skips this check
-            # whenever the two blocks are reordered — for each index the base
-            # and head apps differ, so both records dodge the version gate at
-            # once, in a diff where nothing signals "skip me".
-            BASE_I="$(index_of_app "$BASE_TOML" "$APP_ID")"
-            BASE_STATE=""
-            BASE_VERSION=""
-            if [ -n "$BASE_I" ]; then
-                BASE_STATE="$(field_of_record "$BASE_I" state "$BASE_TOML")"
-                BASE_VERSION="$(field_of_record "$BASE_I" version "$BASE_TOML")"
-            fi
-            if [ -n "$BASE_STATE" ]; then
-                if [ "$BASE_STATE" != "$STATE" ] && [ "$VERSION" -le "$BASE_VERSION" ]; then
-                    echo "  FAILED: the record changed but version did not increase"
-                    echo "    base ($BASE_SHA): version $BASE_VERSION"
-                    echo "    head ($HEAD_SHA): version $VERSION"
-                    echo ""
-                    echo "  Publishing at an already-used version is a silent no-op:"
-                    echo "  the network accepts it and keeps the OLD record."
-                    FAILED=1
-                elif [ "$BASE_STATE" != "$STATE" ]; then
-                    echo "  version advanced $BASE_VERSION -> $VERSION"
-                fi
+    if [ -n "$BASE_TOML" ]; then
+        # Looked up BY app_id. An index-matched lookup skips this check
+        # whenever the two blocks are reordered — for each index the base
+        # and head apps differ, so both records dodge the version gate at
+        # once, in a diff where nothing signals "skip me".
+        BASE_I="$(index_of_app "$BASE_TOML" "$APP_ID")"
+        if [ -n "$BASE_I" ]; then
+            BASE_STATE="$(field_of_record "$BASE_I" state "$BASE_TOML")"
+            BASE_VERSION="$(field_of_record "$BASE_I" version "$BASE_TOML")"
+            # `! -gt`, not `-le`: if the base version is missing or not a
+            # number the comparison errors, and must then fail, not pass.
+            if [ "$BASE_STATE" != "$STATE" ] && ! [ "$VERSION" -gt "$BASE_VERSION" ]; then
+                echo "  FAILED: the record changed but version did not increase"
+                echo "    base ($FORK_SHA): version $BASE_VERSION"
+                echo "    head ($HEAD_SHA): version $VERSION"
+                echo ""
+                echo "  Publishing at an already-used version is a silent no-op:"
+                echo "  the network accepts it and keeps the OLD record."
+                FAILED=1
+            elif [ "$BASE_STATE" != "$STATE" ]; then
+                echo "  version advanced $BASE_VERSION -> $VERSION"
             fi
         fi
-        rm -f "$BASE_TOML"
     fi
     echo ""
 done

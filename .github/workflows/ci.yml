@@ -78,8 +78,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # Full history: the gate compares against the PR's base commit to
-          # confirm the version moved and that no record vanished.
+          # Full history: the gate compares against the commit the PR forked
+          # from to confirm the version moved and that no record vanished.
           fetch-depth: 0
       - run: command -v b3sum || cargo install b3sum --locked
 
@@ -105,6 +105,11 @@ jobs:
           test "${#REV}" -ge 7 || { echo "POINTER_TOOL_REV too short: '$REV'"; exit 1; }
           cargo install --git https://github.com/freenet/freenet-migrate \
             --rev "$REV" --features publish --locked freenet-pointer-contract
+
+      # The gate once skipped its base comparison on every PR and still passed,
+      # so its ability to say no is itself tested.
+      - name: Test the pointer gate
+        run: ./scripts/tests/check-pointer-freshness-test.sh
 
       # This workflow runs on pushes to main as well as on PRs, and on a push
       # `github.event.pull_request.*` is EMPTY — passing those through would
