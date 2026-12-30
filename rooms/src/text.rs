@@ -338,7 +338,8 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(redact_invitation_secrets(&hostile), "[REDACTED]");
         let took = start.elapsed();
-        // Linear is well under a second even in a debug build on a busy host.
+        // Linear takes 0.1 to 0.2 s in a debug build, and quadratic takes minutes.
+        // The room between them is for a busy host.
         assert!(
             took.as_secs() < 10,
             "redact_invitation_secrets took {took:?}"

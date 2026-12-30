@@ -20431,7 +20431,8 @@ mod tests {
         let got = redact_secrets(&hostile);
         let took = start.elapsed();
         assert_eq!(got, "[REDACTED]");
-        // Linear is well under a second even in a debug build on a busy host.
+        // Linear takes 0.1 to 0.2 s in a debug build, and quadratic takes minutes.
+        // The room between them is for a busy host.
         assert!(took.as_secs() < 10, "redact_secrets took {took:?}");
 
         // `forget_locators` redacts raw unparseable `invitation=` input before logging Forgotten.
