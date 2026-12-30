@@ -20425,16 +20425,15 @@ mod tests {
             None
         );
 
-        // 400 KB pathological nested `%2525...` completes in linear `O(N)` time (< 500ms).
+        // 400 KB pathological nested `%2525...` completes in linear `O(N)` time.
         let hostile = format!("%2{}", "52".repeat(200_000));
         let start = Instant::now();
         let got = redact_secrets(&hostile);
+        let took = start.elapsed();
         assert_eq!(got, "[REDACTED]");
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "redact_secrets took {:?}",
-            start.elapsed()
-        );
+        // Linear takes 0.1 to 0.2 s in a debug build, and quadratic takes minutes.
+        // The room between them is for a busy host.
+        assert!(took.as_secs() < 10, "redact_secrets took {took:?}");
 
         // `forget_locators` redacts raw unparseable `invitation=` input before logging Forgotten.
         let dir = tempfile::tempdir().unwrap();

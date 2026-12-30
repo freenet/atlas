@@ -337,10 +337,12 @@ mod tests {
         let hostile = format!("%2{}", "52".repeat(200_000));
         let start = std::time::Instant::now();
         assert_eq!(redact_invitation_secrets(&hostile), "[REDACTED]");
+        let took = start.elapsed();
+        // Linear takes 0.1 to 0.2 s in a debug build, and quadratic takes minutes.
+        // The room between them is for a busy host.
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(500),
-            "redact_invitation_secrets took {:?}",
-            start.elapsed()
+            took.as_secs() < 10,
+            "redact_invitation_secrets took {took:?}"
         );
         assert_eq!(
             redact_invitation_secrets("x?invitation=[REDACTED]SECRET99&y=1"),
