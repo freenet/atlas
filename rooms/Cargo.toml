@@ -17,6 +17,7 @@ description = "Atlas indexing of public River rooms: eligibility, descriptor sch
 # owner signature is verified over the exact bytes River signs.
 
 [dependencies]
+atlas-activity = { path = "../activity" }
 atlas-common = { workspace = true, features = ["rng"] }
 ciborium.workspace = true
 ed25519-dalek.workspace = true

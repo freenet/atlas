@@ -6,6 +6,7 @@
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
 
+use atlas_activity::{Activity, EXT_ACTIVITY};
 #[cfg(test)]
 use atlas_common::SubjectId;
 use atlas_common::{IndexEntry, IndexState, Kind, Locator, VerifyStatus};
@@ -132,6 +133,7 @@ body { margin:0; background:var(--bg); color:var(--fg); line-height:1.5;
 .star { color:var(--dim); font-size:.82rem; }
 .card h3 { margin:0 0 .4rem; font-size:1.04rem; font-weight:620; letter-spacing:-0.01em;
   line-height:1.3; }
+.act { color:var(--dim); font-size:.78rem; margin:-.2rem 0 .5rem; }
 .snip { color:var(--dim); font-size:.875rem; line-height:1.45; margin:0 0 .8rem;
   display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
 .tags { display:flex; flex-wrap:wrap; gap:.32rem; margin:0 0 .9rem; }
@@ -324,6 +326,9 @@ fn EntryCard(entry: IndexEntry) -> Element {
                 }
             }
             h3 { "{entry.title}" }
+            if let Some(label) = activity_label(&entry, (js_sys::Date::now() / 1000.0) as u64) {
+                div { class: "act", "{label}" }
+            }
             p { class: "snip", "{entry.snippet}" }
             if !entry.tags.is_empty() {
                 div { class: "tags",
@@ -349,6 +354,15 @@ fn EntryCard(entry: IndexEntry) -> Element {
             }
         }
     }
+}
+
+/// How active a room is, in the same words as River's Discover Rooms. `None` when
+/// Atlas has not measured it lately or could not read it last time.
+fn activity_label(e: &IndexEntry, now: u64) -> Option<String> {
+    e.verified
+        .as_ref()
+        .filter(|v| e.kind == Kind::new("Room") && v.status.as_str() == VerifyStatus::LIVE)?;
+    Activity::decode(e.ext.as_ref()?.get(EXT_ACTIVITY)?)?.label(now)
 }
 
 /// Set the browser tab title. When served by the Freenet gateway the app runs in
@@ -707,6 +721,29 @@ mod tests {
     }
 
     /// Hiding broken sites must not replace the safe-search filter.
+    #[test]
+    fn only_a_room_read_lately_says_how_active_it_is() {
+        const NOW: u64 = 1_800_000_000;
+        let room = |status: &str| IndexEntry {
+            kind: Kind::new("Room"),
+            ext: Some([("ac".to_string(), format!("{NOW}.{}.20", NOW - 60))].into()),
+            ..verified("room", status)
+        };
+        let live = room(VerifyStatus::LIVE);
+        assert_eq!(
+            activity_label(&live, NOW).as_deref(),
+            Some("Active today · 20+ people this week")
+        );
+        assert_eq!(activity_label(&live, NOW + 3 * 86_400), None);
+        assert_eq!(activity_label(&room(VerifyStatus::UNREACHABLE), NOW), None);
+        let site = IndexEntry {
+            kind: Kind::new("Site"),
+            ..live.clone()
+        };
+        assert_eq!(activity_label(&site, NOW), None);
+        assert_eq!(activity_label(&IndexEntry { ext: None, ..live }, NOW), None);
+    }
+
     #[test]
     fn browsable_still_applies_safe_search() {
         let all = [

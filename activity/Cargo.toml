@@ -1,0 +1,12 @@
+[package]
+name = "atlas-activity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "How active a public room is: the value Atlas stores in an entry's ext map, and the words for it."
+
+# A crate of its own, with no dependencies, because both `atlas-rooms` (native
+# only) and `atlas-ui` (wasm32) need it. It must not move into `atlas-common`:
+# any change there re-keys the index.
+
+[dependencies]

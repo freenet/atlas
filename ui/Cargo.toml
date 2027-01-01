@@ -6,6 +6,7 @@ license.workspace = true
 description = "Atlas Discover UI (Dioxus web app, served as a Freenet web-container)"
 
 [dependencies]
+atlas-activity = { path = "../activity" }
 atlas-common.workspace = true
 dioxus = { version = "0.7.3", features = ["web"] }
 freenet-stdlib = { workspace = true, features = ["net"] }

@@ -21,6 +21,7 @@
 //! The round trip is pinned against configurations produced by real
 //! `river-core` (the `golden` module in `rooms/tests/rooms.rs`).
 
+use atlas_activity::{Activity, WEEK};
 use ciborium::Value;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
@@ -217,6 +218,8 @@ fn river_fast_hash(bytes: &[u8]) -> i64 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PublicMessage {
     pub author: Option<i64>,
+    /// When its sender says it was sent, in Unix seconds.
+    pub sent_at: Option<u64>,
     pub text: String,
 }
 
@@ -246,6 +249,45 @@ pub(crate) struct PublicMessagesView {
 /// closed by setting `truncated = true`.
 pub const MAX_MESSAGES_READ: usize = 1_000;
 
+/// The newest [`MAX_MESSAGES_READ`] of [`visible_messages`].
+pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
+    let mut view = visible_messages(state);
+    let n = view.messages.len();
+    if n > MAX_MESSAGES_READ {
+        view.messages.drain(..n - MAX_MESSAGES_READ);
+    }
+    view
+}
+
+/// How active a room is, from the messages its state keeps. Only what people
+/// wrote counts: not joins, reactions, edits or deleted messages. A message dated
+/// after `now` is ignored, since its time is its sender's word.
+///
+/// `None` when messages could not be read and the rest do not show the room to be
+/// active: calling it quiet would be a guess.
+pub fn measure_activity(state: &[u8], now: u64) -> Option<Activity> {
+    let view = visible_messages(state);
+    let mut unread = view.truncated;
+    let mut last = None;
+    let mut people = std::collections::HashSet::new();
+    for m in &view.messages {
+        let Some(at) = m.sent_at else {
+            unread = true;
+            continue;
+        };
+        if at > now {
+            continue;
+        }
+        last = last.max(Some(at));
+        if now - at <= WEEK {
+            people.extend(m.author);
+        }
+    }
+    let people = u32::try_from(people.len()).unwrap_or(u32::MAX);
+    let activity = Activity::new(now, last, people);
+    (!unread || activity.is_active(now)).then_some(activity)
+}
+
 /// Extract recent plaintext message bodies from an already-verified public room
 /// state, matching River's two-pass `rebuild_actions_state` projection. Private
 /// messages and unvalidated reply quote fields (`target_author_name`,
@@ -255,7 +297,7 @@ pub const MAX_MESSAGES_READ: usize = 1_000;
 /// (`fast_hash(signature)`). Pass 2 applies same-author `ACTION_TYPE_EDIT` (1)
 /// and `ACTION_TYPE_DELETE` (2) in message order; cross-author edits/deletes
 /// are ignored, matching River's display logic.
-pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
+fn visible_messages(state: &[u8]) -> PublicMessagesView {
     #[derive(Deserialize)]
     struct RecentMessagesOnly {
         #[serde(default)]
@@ -263,6 +305,7 @@ pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
     }
     struct Slot {
         author: Option<i64>,
+        sent_at: Option<u64>,
         text: String,
         deleted: bool,
     }
@@ -310,6 +353,11 @@ pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
             continue;
         };
         let author = cbor_map_get(msg_obj, "author").and_then(cbor_i64);
+        // River's `SignedTime`, encoded as serde encodes `SystemTime`.
+        let sent_at = cbor_map_get(msg_obj, "time")
+            .and_then(|t| cbor_map_get(t, "secs_since_epoch"))
+            .and_then(cbor_i64)
+            .and_then(|s| u64::try_from(s).ok());
         let msg_id = cbor_map_get(entry, "signature")
             .and_then(cbor_bytes)
             .map(|b| river_fast_hash(&b));
@@ -338,6 +386,7 @@ pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
                     let idx = slots.len();
                     slots.push(Slot {
                         author,
+                        sent_at,
                         text: t.clone(),
                         deleted: false,
                     });
@@ -420,19 +469,17 @@ pub(crate) fn public_messages_from_state(state: &[u8]) -> PublicMessagesView {
         }
     }
 
-    let mut out: Vec<PublicMessage> = slots
+    let messages = slots
         .into_iter()
         .filter(|s| !s.deleted)
         .map(|s| PublicMessage {
             author: s.author,
+            sent_at: s.sent_at,
             text: s.text,
         })
         .collect();
-    if out.len() > MAX_MESSAGES_READ {
-        out.drain(..out.len() - MAX_MESSAGES_READ);
-    }
     PublicMessagesView {
-        messages: out,
+        messages,
         truncated: incomplete,
     }
 }
