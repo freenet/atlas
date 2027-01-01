@@ -1514,6 +1514,7 @@ async fn add(
 /// there arrives as an opaque `InvalidUpdateWithInfo` from the node; checking
 /// here names the offending field.
 fn signed_live_record(entry: IndexEntry, online: &SigningKey) -> Result<SignedRecord> {
+    check_path_components(&entry.locator)?;
     let body = RecordBody::Live(entry);
     body.check_structure()
         .map_err(|e| anyhow!("entry would be rejected by the contract: {e}"))?;
@@ -1522,6 +1523,25 @@ fn signed_live_record(entry: IndexEntry, online: &SigningKey) -> Result<SignedRe
         by: online.verifying_key(),
         body,
     })
+}
+
+/// Refuse a `.`/`..` segment in the path, query or fragment taken separately.
+///
+/// A URL parser ends the path at the first `?` or `#`, so a segment can end there
+/// as well as at a slash. The crawler checks the components the same way before
+/// it accepts a link (`normalize_contract_target`).
+fn check_path_components(locator: &Locator) -> Result<()> {
+    let path = match locator {
+        Locator::Freenet { path, .. } | Locator::AppResource { path, .. } => path,
+        Locator::External { .. } => return Ok(()),
+    };
+    if path
+        .split(['?', '#'])
+        .any(atlas_common::path::has_dot_segment)
+    {
+        bail!("locator path {path:?} contains a `.`/`..` segment (in any encoding)");
+    }
+    Ok(())
 }
 
 /// `Classification::classifier` for a judgement made by a person running
@@ -3645,6 +3665,61 @@ mod tests {
 
         // …and a legal map goes through, so none of the above passes vacuously.
         assert!(with_ext(vec![("k".to_string(), "v".to_string())]).is_ok());
+    }
+
+    /// Goes through `signed_live_record`, the one place `add`, `update` and the
+    /// room commands all sign a live entry.
+    #[test]
+    fn a_dot_segment_ending_at_a_query_or_fragment_is_not_signed() {
+        let key = generate_key();
+        let sign_path = |path: &str, app: bool| {
+            let locator = if app {
+                Locator::AppResource {
+                    app: "delta".to_string(),
+                    resource: "AmcVD92D3U".to_string(),
+                    path: path.to_string(),
+                }
+            } else {
+                Locator::Freenet {
+                    contract_id: ID_A.to_string(),
+                    path: path.to_string(),
+                }
+            };
+            let e = IndexEntry {
+                locator,
+                ..entry(1)
+            };
+            signed_live_record(e, &key)
+        };
+        for app in [false, true] {
+            for bad in [
+                "/..?x",
+                "/..#x",
+                "/.?x",
+                "/.#x",
+                "/a/..?x#y",
+                "/%2e%2e?x",
+                "/.%2e#x",
+                "/%252e%252e?x",
+                "/a?..#x",
+            ] {
+                let err = sign_path(bad, app).expect_err(bad);
+                assert!(err.to_string().contains("segment"), "{bad:?}: {err}");
+            }
+            for ok in [
+                "",
+                "/",
+                "/#x",
+                "/a?b=1",
+                "/a?b=1#c",
+                "/a..?x",
+                "/v1.2#x",
+                "/a?v=..",
+                "/#AmcVD92D3U/2/links",
+            ] {
+                sign_path(ok, app).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+            }
+        }
     }
 
     /// `IndexEntry` EXACTLY as it was before `class` / `verified` / `ext` were
