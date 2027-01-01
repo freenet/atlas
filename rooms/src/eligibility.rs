@@ -4,8 +4,10 @@
 use atlas_common::{Locator, MAX_TITLE};
 use ed25519_dalek::VerifyingKey;
 
+use atlas_activity::Activity;
+
 use crate::text::{redact_invitation_secrets, sanitize_line, sanitize_line_checked};
-use crate::view::public_messages_from_state;
+use crate::view::{measure_activity, public_messages_from_state};
 use crate::view::{Privacy, RoomConfig, ViewError};
 
 /// App slug under which River rooms are indexed (`Locator::AppResource::app`).
@@ -66,6 +68,9 @@ pub struct RoomDescriptor {
     pub configuration_version: u32,
     /// Owner-supplied room name, sanitised and cut to `MAX_TITLE` bytes.
     pub name: String,
+    /// How active the room was when this was read ([`evaluate_at`]). `None` when
+    /// not measured, or when the messages could not be read.
+    pub activity: Option<Activity>,
 }
 
 /// Why a room must NOT be (or stay) in the index.
@@ -150,6 +155,15 @@ pub fn evaluate(owner: &VerifyingKey, state: &[u8], submitted: bool) -> Decision
     decide(owner, &cfg, submitted)
 }
 
+/// [`evaluate`], and how active an eligible room is at `now`.
+pub fn evaluate_at(owner: &VerifyingKey, state: &[u8], submitted: bool, now: u64) -> Decision {
+    let mut decision = evaluate(owner, state, submitted);
+    if let Decision::Eligible(desc) = &mut decision {
+        desc.activity = measure_activity(state, now);
+    }
+    decision
+}
+
 /// True when the owner's signed configuration says outright that the room should
 /// not be listed: it is `Private`, or its policy has `listed == false`.
 ///
@@ -186,6 +200,7 @@ pub(crate) fn decide(owner: &VerifyingKey, cfg: &RoomConfig, submitted: bool) ->
         owner: owner.to_bytes(),
         configuration_version: cfg.configuration_version,
         name,
+        activity: None,
     })
 }
 

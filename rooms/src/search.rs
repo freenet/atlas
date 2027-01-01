@@ -11,10 +11,11 @@
 //! text is only a snapshot, and River should read the owner's current name and
 //! description from the room state itself once it has joined or previewed it.
 
+use atlas_activity::Activity;
 use atlas_common::{Audience, Classification, IndexEntry, IndexState, Kind, VerifyStatus};
 
 use crate::eligibility::{owner_of_locator, parse_owner};
-use crate::entry::{snippet_source, stored_config_version, TextSource, ROOM_KIND};
+use crate::entry::{snippet_source, stored_activity, stored_config_version, TextSource, ROOM_KIND};
 
 /// What Atlas last learned about whether the room can be joined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +48,9 @@ pub struct RoomHit {
     pub class: Option<Classification>,
     /// Owner-signed configuration version the snapshot was read at.
     pub config_version: Option<u32>,
+    /// How active the room was when Atlas last measured it. `None` unless the
+    /// entry is marked `live`.
+    pub activity: Option<Activity>,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +131,11 @@ fn hit(e: &IndexEntry, f: &RoomFilter) -> Option<RoomHit> {
         last_verified_at: e.verified.as_ref().map(|v| v.last_verified_at),
         class: e.class.clone(),
         config_version: stored_config_version(e),
+        activity: e
+            .verified
+            .as_ref()
+            .filter(|v| v.status.as_str() == VerifyStatus::LIVE)
+            .and_then(|_| stored_activity(e)),
     })
 }
 

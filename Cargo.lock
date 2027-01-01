@@ -150,6 +150,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-activity"
+version = "0.1.0"
+
+[[package]]
 name = "atlas-crawler"
 version = "0.1.0"
 dependencies = [
@@ -180,6 +184,7 @@ dependencies = [
 name = "atlas-rooms"
 version = "0.1.0"
 dependencies = [
+ "atlas-activity",
  "blake3",
  "bs58",
  "ciborium",
@@ -194,6 +199,7 @@ dependencies = [
 name = "atlas-ui"
 version = "0.1.0"
 dependencies = [
+ "atlas-activity",
  "ciborium",
  "dioxus",
  "fn-atlas-common",

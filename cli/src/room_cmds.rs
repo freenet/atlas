@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use atlas_common::{IndexState, RecordBody, SignedRecord};
 use atlas_rooms::contract::room_instance_id;
 use atlas_rooms::eligibility::{
-    evaluate, inspect_for_crawler_with_submission, owner_b58, owner_of_locator, owner_withdrew,
+    evaluate_at, inspect_for_crawler_with_submission, owner_b58, owner_of_locator, owner_withdrew,
     parse_owner, room_locator, Decision, Exclusion,
 };
 use atlas_rooms::entry::{
@@ -587,9 +587,10 @@ fn decision_for_submission(
     owner: &VerifyingKey,
     state: Option<Vec<u8>>,
     submitted: bool,
+    now: u64,
 ) -> Decision {
     match state {
-        Some(bytes) => evaluate(owner, &bytes, submitted),
+        Some(bytes) => evaluate_at(owner, &bytes, submitted, now),
         None => Decision::Excluded(
             Exclusion::Unverifiable("the node could not find the room contract".into()),
             None,
@@ -599,7 +600,7 @@ fn decision_for_submission(
 
 #[cfg(test)]
 fn decision_for(owner: &VerifyingKey, state: Option<Vec<u8>>) -> Decision {
-    decision_for_submission(owner, state, true)
+    decision_for_submission(owner, state, true, now_secs())
 }
 
 fn verify_fetched_index(dir: &Path, slug: &str, s: IndexState) -> Result<IndexState> {
@@ -654,7 +655,7 @@ fn sync_one_with_policy(
     mint: &MintOptions,
     now: u64,
 ) -> Result<(Vec<SignedRecord>, Vec<String>, String)> {
-    let decision = decision_for_submission(owner, room_state, submitted);
+    let decision = decision_for_submission(owner, room_state, submitted, now);
     let read = describe_read(&decision);
     let p = plan_with_promotion(state, owner, &decision, ch, mint, promote_opt_in, now)
         .map_err(|e| anyhow!("{e}"))?;
@@ -808,7 +809,7 @@ fn check_expected_config_version(
     submitted: bool,
     expected_cv: u32,
 ) -> Result<()> {
-    match decision_for_submission(owner, room.cloned(), submitted) {
+    match decision_for_submission(owner, room.cloned(), submitted, now_secs()) {
         Decision::Eligible(ref desc) if desc.configuration_version == expected_cv => Ok(()),
         Decision::Eligible(ref desc) => bail!(
             "room {} configuration_version changed since inspection (expected {}, got {}); \
@@ -1075,7 +1076,7 @@ where
         };
         let submitted = entry_is_curator_submitted(index, o);
         let withdrew = room.as_deref().is_some_and(|s| owner_withdrew(o, s));
-        let decision = decision_for_submission(o, room, submitted);
+        let decision = decision_for_submission(o, room, submitted, now);
         if matches!(decision, Decision::Excluded(Exclusion::Unverifiable(_), _)) {
             proved_nothing.push(o);
         } else {
@@ -1246,7 +1247,7 @@ pub async fn room_refresh(
     .await
 }
 
-fn hit_json(h: &RoomHit) -> serde_json::Value {
+fn hit_json(h: &RoomHit, now: u64) -> serde_json::Value {
     serde_json::json!({
         "owner_key": h.owner_key,
         "subject_id": h.subject_id,
@@ -1263,6 +1264,7 @@ fn hit_json(h: &RoomHit) -> serde_json::Value {
         "availability": format!("{:?}", h.availability).to_lowercase(),
         "last_verified_at": h.last_verified_at,
         "config_version": h.config_version,
+        "activity": h.activity.and_then(|a| a.label(now)),
     })
 }
 
@@ -1279,6 +1281,7 @@ pub async fn rooms(
         IndexRead::Present(s) => *s,
         IndexRead::Empty | IndexRead::Unfindable => bail!("the node could not read the index"),
     };
+    let now = now_secs();
     let hits = search(
         &index,
         &RoomFilter {
@@ -1287,11 +1290,11 @@ pub async fn rooms(
             safe_search: !all,
             only_live,
             stale_after_secs: Some(atlas_rooms::entry::REVERIFY_AFTER_SECS * 2),
-            now: now_secs(),
+            now,
         },
     );
     if json {
-        let v: Vec<_> = hits.iter().map(hit_json).collect();
+        let v: Vec<_> = hits.iter().map(|h| hit_json(h, now)).collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
         for h in &hits {
@@ -1553,6 +1556,7 @@ mod tests {
             last_verified_at: None,
             class: None,
             config_version: None,
+            activity: None,
         };
         let none = ClassArgs::default();
         assert!(refuse_new_entry_flags_on_existing(Some(&hit), "", false, &none).is_ok());
@@ -2926,6 +2930,59 @@ mod tests {
             "{err_excl:#}"
         );
         let _ = params;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sweep measures the rooms it reads; nothing else does.
+    #[test]
+    fn a_refresh_publishes_how_active_a_room_is() {
+        let dir = tmpdir("refresh-activity");
+        let (mut state, params) = index_with_keys(&dir);
+        let sk = SigningKey::from_bytes(&[61; 32]);
+        let vk = sk.verifying_key();
+        let bytes = room_state(&sk, 1, "Public", "Room");
+        let mint = MintOptions::default();
+        let (recs, _, _) =
+            sync_one(&dir, &state, &vk, Some(bytes.clone()), None, &mint, 100).unwrap();
+        let delta = IndexDelta {
+            key_auth: None,
+            records: recs,
+            apps: None,
+        };
+        state.apply_delta(&delta, &params).unwrap();
+        let now = 100 + 2 * 86_400;
+        let mut sent = Vec::new();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(room_refresh_with(
+                &dir,
+                &state,
+                &[vk],
+                None,
+                false,
+                false,
+                now,
+                |_| {
+                    let read = bytes.clone();
+                    async move { Ok(Some(read)) }
+                },
+                |recs| {
+                    sent = recs;
+                    async { Ok(()) }
+                },
+            ))
+            .unwrap();
+        let [SignedRecord {
+            body: RecordBody::Live(e),
+            ..
+        }] = sent.as_slice()
+        else {
+            panic!("expected one live record");
+        };
+        let activity = atlas_rooms::entry::stored_activity(e).expect("measured");
+        // Read at `now`, not when the room was added.
+        assert!(activity.encode().starts_with(&format!("{now}.")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -11,6 +11,7 @@
 //! | `ext.ss` | `c` curator or `l` LLM; absent when `snippet` is empty |
 //! | `ext.cv` | owner-signed `configuration_version` the name was read at |
 //! | `ext.rv` | room-descriptor schema version, `"1"` |
+//! | `ext.ac` | how active the room is, see [`atlas_activity`]; absent when never measured |
 //! | `tags`, `class`, `featured` | curator-asserted, as for any entry |
 //! | `verified` | when Atlas last read the room's signed state, and what it found |
 //!
@@ -25,13 +26,15 @@
 //! first fetching the room.
 //!
 //! Everything lives in existing open fields. There is no new typed field, so no
-//! change under `common/` and no re-key. `ext` uses under 24 bytes of its
-//! 64-byte budget.
+//! change under `common/` and no re-key. `ext` uses at most 51 bytes of its
+//! 64-byte budget and 6 of its 8 keys.
 
 use std::collections::BTreeMap;
 
+use atlas_activity::{Activity, EXT_ACTIVITY};
 use atlas_common::{
-    Classification, IndexEntry, Kind, SubjectId, Verification, VerifyStatus, MAX_SNIPPET,
+    Classification, IndexEntry, Kind, SubjectId, Verification, VerifyStatus, MAX_EXT_KEYS,
+    MAX_EXT_TOTAL_BYTES, MAX_SNIPPET,
 };
 
 use crate::eligibility::{room_locator, RoomDescriptor};
@@ -118,6 +121,28 @@ fn ext_for(
     m
 }
 
+/// Whether the contract accepts `ext`'s size.
+fn fits(ext: &BTreeMap<String, String>) -> bool {
+    let bytes: usize = ext.iter().map(|(k, v)| k.len() + v.len()).sum();
+    ext.len() <= MAX_EXT_KEYS && bytes <= MAX_EXT_TOTAL_BYTES
+}
+
+/// `ext` with `activity` in it, or `None` if another writer's keys leave no room:
+/// the entry is worth more than the label.
+fn with_activity(
+    ext: &BTreeMap<String, String>,
+    activity: &Activity,
+) -> Option<BTreeMap<String, String>> {
+    let mut m = ext.clone();
+    m.insert(EXT_ACTIVITY.into(), activity.encode());
+    fits(&m).then_some(m)
+}
+
+/// How active the room was when the entry was published, if it says.
+pub fn stored_activity(e: &IndexEntry) -> Option<Activity> {
+    Activity::decode(e.ext.as_ref()?.get(EXT_ACTIVITY)?)
+}
+
 fn verified_live(now: u64) -> Verification {
     Verification {
         last_verified_at: now,
@@ -148,6 +173,11 @@ pub fn new_entry(
 ) -> Result<IndexEntry, String> {
     let owner = VerifyingKey::from_bytes(&desc.owner).map_err(|e| e.to_string())?;
     let (snippet, src) = card_text(ch);
+    let ext = ext_for(extra_ext.as_ref(), desc.configuration_version, src);
+    let ext = desc
+        .activity
+        .and_then(|a| with_activity(&ext, &a))
+        .unwrap_or(ext);
     Ok(IndexEntry {
         subject_id: SubjectId::random(),
         version: 1,
@@ -160,7 +190,7 @@ pub fn new_entry(
         added_at: now,
         class,
         verified: Some(verified_live(now)),
-        ext: Some(ext_for(extra_ext.as_ref(), desc.configuration_version, src)),
+        ext: Some(ext),
     })
 }
 
@@ -194,6 +224,9 @@ pub fn snippet_source(e: &IndexEntry) -> Option<TextSource> {
 /// A changed body is always at a strictly higher version (see `atlasctl`'s
 /// `next_entry` for why that is not optional), and an unchanged one is never
 /// re-signed: peers would fetch it for nothing.
+///
+/// How active the room is goes out with any other change, and by itself only when
+/// [`Activity::replaces`] says so.
 ///
 /// Renames come through here: the owner's new name replaces `title`. The
 /// snippet is Atlas's and is kept unless a new characterisation is supplied.
@@ -234,11 +267,19 @@ pub fn next_entry_with_promotion(
     if promote_opt_in {
         ext.remove(EXT_SUBMISSION_BASIS);
     }
+    if !fits(&ext) {
+        // Another key grew. An entry the contract refuses would stop the sweep.
+        ext.remove(EXT_ACTIVITY);
+    }
     let class = if requires_listed_opt_in(current) && current.title != desc.name {
         None
     } else {
         current.class.clone()
     };
+    let with_ac = desc.activity.and_then(|a| {
+        let due = a.replaces(stored_activity(current).as_ref());
+        with_activity(&ext, &a).map(|m| (m, due))
+    });
     let live_and_fresh = current.verified.as_ref().is_some_and(|v| {
         v.status.as_str() == VerifyStatus::LIVE
             && now.saturating_sub(v.last_verified_at) < REVERIFY_AFTER_SECS
@@ -248,9 +289,11 @@ pub fn next_entry_with_promotion(
         && current.ext.as_ref() == Some(&ext)
         && current.class == class
         && live_and_fresh
+        && !with_ac.as_ref().is_some_and(|(_, due)| *due)
     {
         return Ok(None);
     }
+    let ext = with_ac.map_or(ext, |(m, _)| m);
     Ok(Some(IndexEntry {
         version: current
             .version

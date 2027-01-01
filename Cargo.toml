@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["common", "contracts/index-contract", "cli", "ui", "crawler", "rooms"]
+members = ["common", "contracts/index-contract", "cli", "ui", "crawler", "rooms", "activity"]
 
 [workspace.package]
 version = "0.1.0"

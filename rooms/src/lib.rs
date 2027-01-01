@@ -9,6 +9,8 @@
 //!   river#974 adds `Configuration.public_admission.listed`), owner signature verified.
 //! - [`entry`]: the descriptor schema (see its module docs) and entry refresh.
 //! - [`reconcile`]: duplicates, renames, stale reads, delisting.
+//! - [`atlas_activity`] (its own crate, shared with the Atlas site): how active a
+//!   room is, measured by [`view::measure_activity`].
 //! - [`search`]: the read API for River's Discover Rooms.
 //! - [`text`]: sanitising owner text.
 //!

@@ -38,6 +38,7 @@ index address does not move.**
 | `ext.ts` | Source of `title`, always `o` (owner). |
 | `ext.cv` | Owner-signed `configuration_version` the title was read at. A read at a lower version is ignored as stale. |
 | `ext.rv` | Room-descriptor schema version, `1`. |
+| `ext.ac` | How active the room was: `<read at>.<newest message, or 0>.<people>`. The first two are Unix seconds; `people` is a lower bound on how many posted in the week before the reading, rounded down to 1, 2, 5, 10, 20, 50 or 100. Show it only while `verified` is `live` and the reading is under two days old. Updated at most daily, or with any other change to the entry. Message times come from senders' clocks and identities are free, so it can be gamed: use it to order and describe rooms, not to vouch for them. Words and rules: [`atlas-activity`](activity/). |
 | `tags`, `class`, `featured` | Curator-asserted, as for any entry. Unclassified rooms are hidden by safe search. |
 | `verified` | When Atlas last read the room's signed state: `live` (read and valid) or `unreachable` (reads have proved nothing for a day or more; not a takedown). The Atlas site still lists such a room; it hides only `Site` entries marked `unreachable`, which takes repeated misses. |
 
@@ -85,7 +86,8 @@ unreadable room changes nothing at first. The entry is marked `unreachable` only
 after 6 failed reads in a row spanning at least 24 hours, counted in
 `river_room_failed_reads.json` in the key directory. A sweep in which most reads
 fail looks like an outage here and counts against no room, so a sweep of a single
-room never marks it. An unchanged room is re-stamped `live` weekly.
+room never marks it. An unchanged room is re-stamped `live` about
+every 36 hours with a new `ext.ac`, or weekly if its activity cannot be measured.
 
 **Limits of the privacy gate, stated plainly.**
 - **Freshness.** The gate proves the configuration was signed by the owner, not

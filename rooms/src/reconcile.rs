@@ -10,7 +10,7 @@ use ed25519_dalek::VerifyingKey;
 
 use crate::eligibility::{room_locator, Decision};
 use crate::entry::{
-    mark_unreachable, new_entry, next_entry_with_promotion, stored_config_version,
+    mark_unreachable, new_entry, next_entry_with_promotion, stored_activity, stored_config_version,
     Characterization, FailedReads, ROOM_KIND,
 };
 
@@ -176,7 +176,12 @@ pub fn plan_with_promotion(
                                 (false, true) => {
                                     format!("promote {:?} to curator-submitted", e.title)
                                 }
-                                (false, false) => format!("update {:?}", e.title),
+                                (false, false) => {
+                                    match stored_activity(&e).and_then(|a| a.label(now)) {
+                                        Some(label) => format!("update {:?} ({label})", e.title),
+                                        None => format!("update {:?}", e.title),
+                                    }
+                                }
                             });
                             actions.push(Action::Update(Box::new(e)));
                         }
