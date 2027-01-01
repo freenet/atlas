@@ -8,6 +8,7 @@ mod room_cmds;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -212,7 +213,8 @@ impl EntryEdits {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Generate the root and online signing keys.
+    /// Generate the root and online signing keys. Refuses if either already
+    /// exists in the key directory.
     Keygen,
     /// PUT a fresh, empty index (root authorizes the online key).
     Init,
@@ -1396,11 +1398,28 @@ fn webapp_sign(dir: &Path, archive: &Path, version: u32, out_meta: &Path) -> Res
     Ok(())
 }
 
+/// Never replaces a key: without root.key the live index can never be updated
+/// again. Both paths are checked before either is written, so a refusal leaves
+/// the directory as it was.
 fn keygen(dir: &Path) -> Result<()> {
+    let root_path = dir.join("root.key");
+    let online_path = dir.join("online.key");
+    for path in [&root_path, &online_path] {
+        // Not `exists()`, which reports a dangling symlink as absent.
+        match fs::symlink_metadata(path) {
+            Ok(_) => bail!(
+                "{} already exists, so no keys were written. To make keys for \
+                 another index, pass --key-dir with a different directory.",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
+        }
+    }
     let root = generate_key();
     let online = generate_key();
-    save_key(&dir.join("root.key"), &root)?;
-    save_key(&dir.join("online.key"), &online)?;
+    save_key(&root_path, &root)?;
+    save_key(&online_path, &online)?;
     println!("keys written to {}", dir.display());
     println!("root_vk:   {}", b58(root.verifying_key().as_bytes()));
     println!("online_vk: {}", b58(online.verifying_key().as_bytes()));
@@ -2313,12 +2332,19 @@ fn resolve_key_dir(opt: &Option<PathBuf>) -> PathBuf {
     })
 }
 
+/// Writes a new key file, readable only by its owner. Fails if the file exists.
 fn save_key(path: &Path, key: &SigningKey) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, key.to_bytes()).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(&key.to_bytes()))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 fn load_key(path: &Path) -> Result<SigningKey> {
@@ -4046,5 +4072,71 @@ mod tests {
             } => assert_eq!(expected_config_version, Some(7)),
             other => panic!("unexpected cmd: {other:?}"),
         }
+    }
+
+    /// A fresh, empty directory for one keygen test.
+    fn keygen_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("atlasctl-keygen-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn keygen_writes_a_loadable_private_pair() {
+        // A missing directory is created, as on a first run.
+        let dir = keygen_dir("fresh").join("nested");
+        keygen(&dir).unwrap();
+        let root = load_key(&dir.join("root.key")).unwrap();
+        let online = load_key(&dir.join("online.key")).unwrap();
+        assert_ne!(root.to_bytes(), online.to_bytes());
+        #[cfg(unix)]
+        for name in ["root.key", "online.key"] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{name} is readable by others: {mode:o}");
+        }
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn keygen_twice_keeps_the_first_keys() {
+        let dir = keygen_dir("twice");
+        keygen(&dir).unwrap();
+        let root = fs::read(dir.join("root.key")).unwrap();
+        let online = fs::read(dir.join("online.key")).unwrap();
+
+        let err = keygen(&dir).unwrap_err().to_string();
+        assert!(err.contains("root.key"), "{err}");
+        assert!(err.contains("--key-dir"), "{err}");
+        assert_eq!(fs::read(dir.join("root.key")).unwrap(), root);
+        assert_eq!(fs::read(dir.join("online.key")).unwrap(), online);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keygen_writes_nothing_when_either_key_exists() {
+        for (present, absent) in [("root.key", "online.key"), ("online.key", "root.key")] {
+            let dir = keygen_dir(&format!("only-{present}"));
+            fs::write(dir.join(present), b"existing").unwrap();
+
+            let err = keygen(&dir).unwrap_err().to_string();
+            assert!(err.contains(present), "{err}");
+            assert_eq!(fs::read(dir.join(present)).unwrap(), b"existing");
+            assert!(!dir.join(absent).exists(), "{absent} was written");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn save_key_never_replaces_a_file() {
+        // keygen checks first, but the write itself must also refuse, so a key
+        // that appears after the check still survives.
+        let dir = keygen_dir("save");
+        let path = dir.join("root.key");
+        fs::write(&path, b"existing").unwrap();
+        assert!(save_key(&path, &generate_key()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
