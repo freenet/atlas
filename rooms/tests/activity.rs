@@ -1,7 +1,7 @@
 //! Measuring how active a room is, and when that is published.
 
 use atlas_activity::{Activity, EXT_ACTIVITY};
-use atlas_common::{IndexEntry, RecordBody, MAX_EXT_KEYS};
+use atlas_common::{IndexEntry, RecordBody, MAX_EXT_KEYS, MAX_EXT_TOTAL_BYTES};
 use atlas_rooms::eligibility::RoomDescriptor;
 use atlas_rooms::entry::{mark_unreachable, new_entry, next_entry, stored_activity};
 use atlas_rooms::view::{measure_activity, MAX_MESSAGES_READ};
@@ -203,6 +203,25 @@ fn an_unreachable_room_keeps_its_reading_but_search_does_not_report_it() {
             ..RoomFilter::default()
         };
         assert_eq!(search(&idx, &f)[0].activity, want);
+    }
+}
+
+#[test]
+fn an_old_reading_gives_way_when_another_key_grows() {
+    let sized = |cv, activity| RoomDescriptor {
+        configuration_version: cv,
+        ..desc(activity)
+    };
+    // Exactly at the limit with a one-digit configuration version.
+    let used: usize = 3 + 3 + 3 + 2 + busy(NOW, 5).unwrap().encode().len();
+    let extra = [("k".to_string(), "x".repeat(MAX_EXT_TOTAL_BYTES - used - 1))].into();
+    let d = sized(9, busy(NOW, 5));
+    let e = new_entry(&d, None, vec![], false, None, Some(extra), NOW).unwrap();
+    assert!(stored_activity(&e).is_some());
+    for activity in [None, busy(NOW + 1, 5)] {
+        let e = next(&e, sized(10, activity), NOW + 1).expect("published");
+        assert_eq!(stored_activity(&e), None);
+        RecordBody::Live(e).check_structure().unwrap();
     }
 }
 

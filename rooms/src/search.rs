@@ -48,8 +48,8 @@ pub struct RoomHit {
     pub class: Option<Classification>,
     /// Owner-signed configuration version the snapshot was read at.
     pub config_version: Option<u32>,
-    /// How active the room was at Atlas's last reading. `None` unless the last
-    /// reading succeeded.
+    /// How active the room was when Atlas last measured it. `None` unless the
+    /// entry is marked `live`.
     pub activity: Option<Activity>,
 }
 

@@ -121,6 +121,12 @@ fn ext_for(
     m
 }
 
+/// Whether the contract accepts `ext`'s size.
+fn fits(ext: &BTreeMap<String, String>) -> bool {
+    let bytes: usize = ext.iter().map(|(k, v)| k.len() + v.len()).sum();
+    ext.len() <= MAX_EXT_KEYS && bytes <= MAX_EXT_TOTAL_BYTES
+}
+
 /// `ext` with `activity` in it, or `None` if another writer's keys leave no room:
 /// the entry is worth more than the label.
 fn with_activity(
@@ -129,8 +135,7 @@ fn with_activity(
 ) -> Option<BTreeMap<String, String>> {
     let mut m = ext.clone();
     m.insert(EXT_ACTIVITY.into(), activity.encode());
-    let bytes: usize = m.iter().map(|(k, v)| k.len() + v.len()).sum();
-    (m.len() <= MAX_EXT_KEYS && bytes <= MAX_EXT_TOTAL_BYTES).then_some(m)
+    fits(&m).then_some(m)
 }
 
 /// How active the room was when the entry was published, if it says.
@@ -261,6 +266,10 @@ pub fn next_entry_with_promotion(
     let mut ext = ext_for(current.ext.as_ref(), cv, src);
     if promote_opt_in {
         ext.remove(EXT_SUBMISSION_BASIS);
+    }
+    if !fits(&ext) {
+        // Another key grew. An entry the contract refuses would stop the sweep.
+        ext.remove(EXT_ACTIVITY);
     }
     let class = if requires_listed_opt_in(current) && current.title != desc.name {
         None

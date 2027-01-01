@@ -2933,6 +2933,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The sweep measures the rooms it reads; nothing else does.
+    #[test]
+    fn a_refresh_publishes_how_active_a_room_is() {
+        let dir = tmpdir("refresh-activity");
+        let (mut state, params) = index_with_keys(&dir);
+        let sk = SigningKey::from_bytes(&[61; 32]);
+        let vk = sk.verifying_key();
+        let bytes = room_state(&sk, 1, "Public", "Room");
+        let mint = MintOptions::default();
+        let (recs, _, _) =
+            sync_one(&dir, &state, &vk, Some(bytes.clone()), None, &mint, 100).unwrap();
+        let delta = IndexDelta {
+            key_auth: None,
+            records: recs,
+            apps: None,
+        };
+        state.apply_delta(&delta, &params).unwrap();
+        let now = 100 + 2 * 86_400;
+        let mut sent = Vec::new();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(room_refresh_with(
+                &dir,
+                &state,
+                &[vk],
+                None,
+                false,
+                false,
+                now,
+                |_| {
+                    let read = bytes.clone();
+                    async move { Ok(Some(read)) }
+                },
+                |recs| {
+                    sent = recs;
+                    async { Ok(()) }
+                },
+            ))
+            .unwrap();
+        let [SignedRecord {
+            body: RecordBody::Live(e),
+            ..
+        }] = sent.as_slice()
+        else {
+            panic!("expected one live record");
+        };
+        let activity = atlas_rooms::entry::stored_activity(e).expect("measured");
+        // Read at `now`, not when the room was added.
+        assert!(activity.encode().starts_with(&format!("{now}.")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One bad read, or an outage of our own, must not mark a healthy room, however
     /// old its `live` stamp. A room whose reads keep failing for a day is marked.
     #[test]

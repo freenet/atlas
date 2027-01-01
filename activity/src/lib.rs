@@ -127,7 +127,11 @@ impl Activity {
     pub fn replaces(&self, published: Option<&Self>) -> bool {
         let Some(old) = published else { return true };
         let now = self.measured_at;
-        let age = now.saturating_sub(old.measured_at);
+        if old.measured_at > now {
+            // Our clock was ahead then. Readers would trust that time for too long.
+            return true;
+        }
+        let age = now - old.measured_at;
         age >= RENEW_AFTER_SECS || (age >= CHANGED_AFTER_SECS && old.label(now) != self.label(now))
     }
 
@@ -224,6 +228,10 @@ mod tests {
         assert!(old.replaces(None));
         assert!(!fresh(DAY - 1, 50).replaces(Some(&old)), "at most daily");
         assert!(fresh(DAY, 50).replaces(Some(&old)), "another band");
+        assert!(
+            old.replaces(Some(&fresh(HOUR, 6))),
+            "from a clock that was ahead"
+        );
         // Same words as readers see now: wait for the renewal.
         let quiet = at(WEEK + DAY, 0);
         let still = |later| Activity::new(NOW + later, Some(NOW - WEEK - DAY), 0);

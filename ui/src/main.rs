@@ -357,7 +357,7 @@ fn EntryCard(entry: IndexEntry) -> Element {
 }
 
 /// How active a room is, in the same words as River's Discover Rooms. `None` when
-/// Atlas has not measured it lately or could not read it last time.
+/// Atlas has not measured it lately or has marked it unreachable.
 fn activity_label(e: &IndexEntry, now: u64) -> Option<String> {
     e.verified
         .as_ref()
@@ -720,7 +720,6 @@ mod tests {
         assert_eq!(browsable([room].iter(), false).count(), 1);
     }
 
-    /// Hiding broken sites must not replace the safe-search filter.
     #[test]
     fn only_a_room_read_lately_says_how_active_it_is() {
         const NOW: u64 = 1_800_000_000;
@@ -744,6 +743,7 @@ mod tests {
         assert_eq!(activity_label(&IndexEntry { ext: None, ..live }, NOW), None);
     }
 
+    /// Hiding broken sites must not replace the safe-search filter.
     #[test]
     fn browsable_still_applies_safe_search() {
         let all = [
