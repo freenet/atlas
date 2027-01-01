@@ -2025,8 +2025,9 @@ impl Pending {
     /// backlog, so pressure falls on the biggest contributor to the overflow.
     ///
     /// The NEWEST entry is the right victim, not the oldest: a recently-posted
-    /// link is the one still present in the room, so if it is evicted the next
-    /// poll simply re-captures it. The oldest queued entry is the one most
+    /// link is the one most likely still on its hub page or in its room, where it
+    /// can be found again. (The River mirror crawl does not look twice: it reads
+    /// each message once.) The oldest queued entry is the one most
     /// likely to have already aged out of the room's history, making its
     /// eviction permanent.
     ///
@@ -2124,7 +2125,9 @@ impl Pending {
     /// then the locator has left the queue and the caller must QUARANTINE it.
     /// Left queued for ever, links to missing resources hold their author's share
     /// for good. Not a permanent verdict like thinness: the resource may only be
-    /// slow to load on our node, so it gets the quarantine's spaced retries.
+    /// slow to load on our node, so it gets the quarantine's spaced retries. As
+    /// for any quarantined locator, those end early if its author's share of the
+    /// quarantine overflows (see [`Quarantine::hold`]).
     ///
     /// `rendered` is [`Page::rendered`]: a renderer failure says nothing about the
     /// resource and leaves the streak as it was.
@@ -2234,7 +2237,7 @@ impl Pending {
         let waiting = self.deferred_len();
         if waiting > 0 {
             eprintln!(
-                "{waiting} room link(s) waiting because their author is at the per-author queue limit ({MAX_PENDING_PER_AUTHOR})"
+                "{waiting} room link(s) waiting because their author is at the per-author queue limit ({MAX_PENDING_PER_AUTHOR}) or the queue is full"
             );
         }
         if self.deferred_dropped > 0 {
@@ -2437,7 +2440,8 @@ fn due_after(cycles: u32, now: u64) -> u64 {
     now.saturating_add(QUARANTINE_SECS.saturating_mul(mult))
 }
 
-/// Locators that failed `MAX_ATTEMPTS` times in a row for TRANSIENT reasons,
+/// Locators that failed `MAX_ATTEMPTS` times in a row for TRANSIENT reasons, or
+/// got their app's placeholder `THIN_VERDICT_RUNS` runs in a row,
 /// held until they are due again, then re-queued — and finally given up on for
 /// good after `MAX_QUARANTINE_CYCLES`.
 ///
@@ -2708,13 +2712,14 @@ impl Quarantine {
         (q, released, decided)
     }
 
-    /// Hold a locator that has burned its attempts on transient errors.
+    /// Hold a locator that has burned its attempts on transient errors, or whose
+    /// app keeps answering with its missing-resource placeholder.
     ///
     /// A locator already here keeps its existing schedule: it is mid-cycle, and
     /// `mark_attempted` has already advanced it.
     /// Returns a locator the caller must now mark SEEN, if holding this one
     /// pushed its author over their share. It must never simply be dropped: by
-    /// the time this is called `record_failure` has already removed the locator
+    /// the time this is called the caller has already removed the locator
     /// from the pending queue, so a silent drop leaves it in NO file at all —
     /// the exact loss this whole type exists to remove, one level down.
     /// Whatever leaves here leaves as a DECISION, with a log line.
@@ -4079,7 +4084,8 @@ fn run_once(
             // A DETERMINISTIC refusal — too little text to describe or to rate,
             // or the app served its missing-resource placeholder. Retrying cannot
             // help today, but the page may gain content later, so it stays queued
-            // and un-penalised. Counted separately from the unresolvable-app case:
+            // and un-penalised until the same answer has come back
+            // THIN_VERDICT_RUNS runs in a row. Counted separately from the unresolvable-app case:
             // reporting both under "their app is not registered" sent a reader
             // hunting a registry fault that did not exist.
             Err(e) if is_deterministic_refusal(&e) => {
@@ -4309,17 +4315,20 @@ fn quarantine_locator(
     (loc, kind, author): (&str, &'static str, &str),
     why: &str,
 ) {
-    let victim = quarantine.hold(loc, kind, author, now_secs());
+    let now = now_secs();
+    let victim = quarantine.hold(loc, kind, author, now);
     if victim.as_deref() != Some(loc) {
         // Only claim a retry when there will be one: when the locator IS the
         // victim, the two lines would contradict each other and `grep 'will
         // retry'` would report a retry that never happens.
         // Hours, not days: the base cooldown is an hour, so `/ 86_400` printed
         // "will retry in 0d", a line an operator reads as "never" while the retry
-        // is in fact imminent.
+        // is in fact imminent. Read from the entry, because one that was held
+        // before keeps its longer wait.
+        let due_at = quarantine.entries.get(loc).map_or(0, |e| e.due_at);
         eprintln!(
             "  quarantining {loc} after {why} — will retry in {}h",
-            QUARANTINE_SECS / 3_600
+            due_at.saturating_sub(now).div_ceil(3_600)
         );
     }
     if let Some(victim) = victim {
@@ -7227,8 +7236,8 @@ fn render_page(
 ///
 /// Deterministic while the resource stays unavailable, so like [`TooThin`] it does not
 /// consume an attempt: the page becomes describable as soon as the site loads. A run
-/// of them ends in quarantine, never straight in the seen file, which would exclude a
-/// real site forever (see [`Pending::record_placeholder`]).
+/// of them ends in quarantine rather than the seen file, which would exclude a real
+/// site forever (see [`Pending::record_placeholder`]).
 #[derive(Debug)]
 struct PlaceholderPage {
     /// Carried from [`Page::rendered`]; only a genuine render counts.
@@ -18531,7 +18540,12 @@ mod tests {
             branch.contains("quarantine_locator("),
             "a transient give-up must quarantine the locator for a later retry"
         );
-        // So must a run of placeholder results, which has left the queue too.
+        // So must a run of placeholder results, which has left the queue too. Only
+        // real renders count, so the error has to carry what the page says.
+        assert!(
+            production.contains("PlaceholderPage {\n                rendered: page.rendered,"),
+            "a renderer failure must not count towards quarantine"
+        );
         let held = production
             .split("if pending.record_placeholder(&loc, missing.rendered) {")
             .nth(1)
@@ -18892,6 +18906,36 @@ mod tests {
         assert!(p.contains(&c) && !p.contains(&b));
         assert_eq!(p.per_author["OTHER"], 1);
         assert_eq!(p.deferred_len(), 0);
+    }
+
+    /// A waiting link must not push out a queued one.
+    #[test]
+    fn waiting_links_keep_waiting_while_the_whole_queue_is_full() {
+        let mut p = Pending::load(TmpFile::new("deferred-full").path());
+        for n in 0..MAX_PENDING_TOTAL {
+            p.insert_raw(format!("freenet:{ID}/{n}"), "site", "X".into(), 0, None);
+        }
+        p.defer(&format!("freenet:{ID}/late"), "site", "A");
+        assert_eq!(p.retry_deferred(&HashSet::new()), 0);
+        assert_eq!(p.evicted, 0);
+        assert_eq!(p.deferred_len(), 1);
+    }
+
+    /// A build older than the waiting list reads a four-field line as an ordinary
+    /// queued entry, so going back to one keeps these links.
+    #[test]
+    fn a_waiting_link_is_saved_in_a_form_older_builds_queue() {
+        let f = TmpFile::new("deferred-rollback");
+        let mut p = Pending::load(f.path());
+        let loc = format!("freenet:{ID}/a");
+        p.defer(&loc, "site", "A");
+        assert!(p.save());
+        let body = fs::read_to_string(f.path()).unwrap();
+        let line = body.lines().last().unwrap();
+        assert_eq!(
+            line.splitn(5, '\t').collect::<Vec<_>>(),
+            ["#deferred", "site", "A", loc.as_str()]
+        );
     }
 
     /// A link to a resource the app does not have must not hold its author's share
