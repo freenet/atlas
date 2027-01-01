@@ -134,7 +134,7 @@
 //!      non-zero number of entries have an owner key; zero means step 1 did not
 //!      take.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1583,6 +1583,15 @@ impl ThinPrint {
             hash: fnv1a64(&normalise_text(text)),
         }
     }
+
+    /// Stands for "the app served its missing-resource placeholder" in a
+    /// [`ThinStreak`], so a run of those is counted in the same column. No page
+    /// has `usize::MAX` characters, so it never equals a real print, and a
+    /// placeholder between two thin verdicts resets the streak (and vice versa).
+    const PLACEHOLDER: Self = Self {
+        visible: usize::MAX,
+        hash: 0,
+    };
 }
 
 /// A run of consecutive too-thin verdicts that all produced the same text.
@@ -1634,6 +1643,11 @@ impl ThinStreak {
 const MAX_PENDING_PER_AUTHOR: usize = 200;
 /// Bound on the whole pending queue.
 const MAX_PENDING_TOTAL: usize = 20_000;
+/// Bound on links one author may have waiting for a place in their own share of
+/// the queue (see [`Pending::defer`]). Links past it are dropped and reported.
+const MAX_DEFERRED_PER_AUTHOR: usize = 1_000;
+/// Bound on waiting links across all authors.
+const MAX_DEFERRED_TOTAL: usize = 10_000;
 /// Reservation for locators listed in the operator's own sources file. Larger
 /// than one member's share, but finite: an unbounded exemption combined with
 /// being un-evictable would let a huge sources file fill the queue and shut out
@@ -1687,6 +1701,9 @@ struct PendingEntry {
 /// moment it is seen, even when the spend budget is exhausted), and description
 /// is billed and rationed out of this queue afterwards. Once a locator is here
 /// it is safe regardless of what the room does next.
+///
+/// A link that does not fit its author's share waits in `deferred`, in the same
+/// file, so that one author's backlog never holds up reading a room.
 struct Pending {
     path: PathBuf,
     /// Discovery order, oldest first — the drain order within one author.
@@ -1700,6 +1717,22 @@ struct Pending {
     refused_author: usize,
     refused_total: usize,
     evicted: usize,
+    /// `author -> (locator, kind)`, oldest first: room links waiting for a place
+    /// in their author's share. Not part of the queue: [`Pending::contains`]
+    /// ignores them, so the same link from another member is queued at once.
+    deferred: BTreeMap<String, Vec<(String, &'static str)>>,
+    deferred_dropped: usize,
+}
+
+/// What [`Pending::try_add`] did with a locator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Placed {
+    Added,
+    AlreadyQueued,
+    /// The author's own share is full. Only that author may pay for this.
+    AuthorFull,
+    /// The whole queue is full and nothing could be evicted.
+    QueueFull,
 }
 
 impl Pending {
@@ -1714,6 +1747,8 @@ impl Pending {
             refused_author: 0,
             refused_total: 0,
             evicted: 0,
+            deferred: BTreeMap::new(),
+            deferred_dropped: 0,
         };
         let Ok(body) = fs::read_to_string(path) else {
             return p;
@@ -1724,6 +1759,20 @@ impl Pending {
         for line in body.lines() {
             if let Some(n) = line.strip_prefix("#cursor\t") {
                 p.cursor = n.trim().parse().unwrap_or(0);
+                continue;
+            }
+            // #deferred \t kind \t author \t locator. Four fields on purpose: a
+            // build that predates this line reads it as an ordinary queued entry,
+            // so rolling back loses no link.
+            if let Some(rest) = line.strip_prefix("#deferred\t") {
+                let f: Vec<&str> = rest.splitn(3, '\t').collect();
+                match f.as_slice() {
+                    [_, author, loc] => match normalize_href(loc.trim()) {
+                        Some((canon, kind)) => p.defer(&canon, kind, author),
+                        None => dropped += 1,
+                    },
+                    _ => dropped += 1,
+                }
                 continue;
             }
             // attempts \t thin \t kind \t author \t locator  (locator last: it
@@ -1871,22 +1920,25 @@ impl Pending {
     /// Refuses past the per-author and total bounds so a flood cannot grow the
     /// queue without limit or crowd out an existing backlog.
     fn add(&mut self, loc: &str, kind: &'static str, author: &str) -> bool {
+        let placed = self.try_add(loc, kind, author);
+        if placed == Placed::AuthorFull {
+            self.refused_author += 1;
+        }
+        placed == Placed::Added
+    }
+
+    /// [`Pending::add`], saying why a locator was not added.
+    fn try_add(&mut self, loc: &str, kind: &'static str, author: &str) -> Placed {
         if self.index.contains(loc) {
-            return false;
+            return Placed::AlreadyQueued;
         }
         // One author's own quota. Refusing here only ever costs that author, so
         // it cannot be used against anyone else. Curated locators get a larger
         // reservation rather than an unbounded exemption: an exemption would let
         // a huge sources file fill the queue and, since curated entries were
         // also un-evictable, re-create the absorbing state from the other side.
-        let own_cap = if author == CURATED_AUTHOR {
-            MAX_PENDING_CURATED
-        } else {
-            MAX_PENDING_PER_AUTHOR
-        };
-        if self.per_author.get(author).copied().unwrap_or(0) >= own_cap {
-            self.refused_author += 1;
-            return false;
+        if self.author_is_full(author) {
+            return Placed::AuthorFull;
         }
         // The global bound EVICTS rather than refuses. Refusing would make a
         // full queue an absorbing state: entries only leave by being described,
@@ -1895,11 +1947,78 @@ impl Pending {
         // Evicting the largest backlog instead means a flood costs the flooder.
         if self.entries.len() >= MAX_PENDING_TOTAL && !self.evict_one() {
             self.refused_total += 1;
-            return false;
+            return Placed::QueueFull;
         }
         self.insert_raw(loc.to_string(), kind, author.to_string(), 0, None);
         self.dirty = true;
-        true
+        Placed::Added
+    }
+
+    fn author_is_full(&self, author: &str) -> bool {
+        let own_cap = if author == CURATED_AUTHOR {
+            MAX_PENDING_CURATED
+        } else {
+            MAX_PENDING_PER_AUTHOR
+        };
+        self.per_author.get(author).copied().unwrap_or(0) >= own_cap
+    }
+
+    /// Keep a link that did not fit its author's share, for
+    /// [`Pending::retry_deferred`] to queue once that author has room.
+    ///
+    /// A room's read position is shared by everyone in it, so it must move past a
+    /// message whatever its author's backlog. Past the bounds a link is dropped
+    /// and reported: first the newest of this author's own, then, if the whole
+    /// list is full, the newest of whoever has most waiting.
+    fn defer(&mut self, loc: &str, kind: &'static str, author: &str) {
+        let own = self.deferred.get(author).map_or(&[][..], Vec::as_slice);
+        if own.iter().any(|(l, _)| l == loc) {
+            return;
+        }
+        if own.len() >= MAX_DEFERRED_PER_AUTHOR {
+            self.deferred_dropped += 1;
+            return;
+        }
+        if self.deferred_len() >= MAX_DEFERRED_TOTAL {
+            if let Some(most) = self.deferred.values_mut().max_by_key(|v| v.len()) {
+                most.pop();
+                self.deferred_dropped += 1;
+            }
+        }
+        self.deferred
+            .entry(author.to_string())
+            .or_default()
+            .push((loc.to_string(), kind));
+        self.dirty = true;
+    }
+
+    fn deferred_len(&self) -> usize {
+        self.deferred.values().map(Vec::len).sum()
+    }
+
+    /// Queue waiting links, oldest first, for each author who has room again, and
+    /// forget those that `suppressed` or the queue already covers. Returns how
+    /// many were queued.
+    ///
+    /// Never evicts: with the whole queue full the links simply keep waiting.
+    fn retry_deferred(&mut self, suppressed: &HashSet<String>) -> usize {
+        let mut queued = 0usize;
+        for (author, links) in std::mem::take(&mut self.deferred) {
+            let mut waiting = Vec::new();
+            for (loc, kind) in links {
+                if suppressed.contains(&loc) || self.contains(&loc) {
+                    self.dirty = true;
+                } else if self.entries.len() >= MAX_PENDING_TOTAL || self.author_is_full(&author) {
+                    waiting.push((loc, kind));
+                } else if self.try_add(&loc, kind, &author) == Placed::Added {
+                    queued += 1;
+                }
+            }
+            if !waiting.is_empty() {
+                self.deferred.insert(author, waiting);
+            }
+        }
+        queued
     }
 
     /// Drop the newest entry belonging to whichever author holds the largest
@@ -1999,6 +2118,24 @@ impl Pending {
         runs >= THIN_VERDICT_RUNS
     }
 
+    /// Record that the app served its missing-resource placeholder for `loc`.
+    ///
+    /// Returns true once that has happened `THIN_VERDICT_RUNS` runs in a row, and
+    /// then the locator has left the queue and the caller must QUARANTINE it.
+    /// Left queued for ever, links to missing resources hold their author's share
+    /// for good. Not a permanent verdict like thinness: the resource may only be
+    /// slow to load on our node, so it gets the quarantine's spaced retries.
+    ///
+    /// `rendered` is [`Page::rendered`]: a renderer failure says nothing about the
+    /// resource and leaves the streak as it was.
+    fn record_placeholder(&mut self, loc: &str, rendered: bool) -> bool {
+        if !rendered || !self.record_thin(loc, ThinPrint::PLACEHOLDER) {
+            return false;
+        }
+        self.remove(loc);
+        true
+    }
+
     /// The order to spend on pending locators: round-robin across authors, and
     /// oldest-first within each author.
     ///
@@ -2094,6 +2231,18 @@ impl Pending {
                 self.refused_total
             );
         }
+        let waiting = self.deferred_len();
+        if waiting > 0 {
+            eprintln!(
+                "{waiting} room link(s) waiting because their author is at the per-author queue limit ({MAX_PENDING_PER_AUTHOR})"
+            );
+        }
+        if self.deferred_dropped > 0 {
+            eprintln!(
+                "warn: {} room link(s) dropped: too many already waiting for a place in the queue (limits {MAX_DEFERRED_PER_AUTHOR} per author, {MAX_DEFERRED_TOTAL} in all)",
+                self.deferred_dropped
+            );
+        }
     }
 
     /// Persist the queue if it changed. Written atomically via a uniquely-named
@@ -2118,6 +2267,11 @@ impl Pending {
                     e.author,
                     loc
                 )
+            }))
+            .chain(self.deferred.iter().flat_map(|(author, links)| {
+                links
+                    .iter()
+                    .map(move |(loc, kind)| format!("#deferred\t{kind}\t{author}\t{loc}\n"))
             }))
             .collect();
         let tmp = sibling_tmp(&self.path);
@@ -3759,6 +3913,7 @@ fn run_once(
     let mut unresolvable = 0usize;
     let mut refused = 0usize;
     let mut placeholders = 0usize;
+    let mut placeholders_held = 0usize;
     let mut retired_thin = 0usize;
     let mut baselines = AppBaselines::default();
     let mut duplicates = 0usize;
@@ -3925,11 +4080,25 @@ fn run_once(
                 // been silently inert twice — once because its probe handle was
                 // memoised, once because a failed probe cached an empty baseline.
                 // Both were invisible in the summary line.
-                if e.chain()
-                    .any(|c| c.downcast_ref::<PlaceholderPage>().is_some())
-                {
-                    eprintln!("  deferring {loc}: {e}");
-                    placeholders += 1;
+                if let Some(missing) = e.chain().find_map(|c| c.downcast_ref::<PlaceholderPage>()) {
+                    if pending.record_placeholder(&loc, missing.rendered) {
+                        placeholders_held += 1;
+                        quarantine_locator(
+                            &mut quarantine,
+                            &mut pending,
+                            &mut seen,
+                            seen_path,
+                            &mut decisions,
+                            (&loc, kind, &author),
+                            &format!(
+                                "{THIN_VERDICT_RUNS} runs in a row got the app's \
+                                 missing-resource placeholder"
+                            ),
+                        );
+                    } else {
+                        eprintln!("  deferring {loc}: {e}");
+                        placeholders += 1;
+                    }
                 } else if let Some(thin) = e.chain().find_map(|c| c.downcast_ref::<TooThin>()) {
                     // A FALLBACK result (renderer failed, or none was configured
                     // this run) says nothing about whether the PAGE is thin — only
@@ -4009,45 +4178,15 @@ fn run_once(
             Err(e) => {
                 eprintln!("  skip {loc}: {e:#}");
                 if pending.record_failure(&loc) {
-                    // QUARANTINE, do not mark seen. Failing to REACH a locator is
-                    // not a decision about it, and `crawler-seen.txt` is
-                    // append-only and never re-read for retry — so marking it
-                    // there excluded the site permanently. Held for
-                    // QUARANTINE_SECS, then queued again.
-                    let victim = quarantine.hold(&loc, kind, &author, now_secs());
-                    if victim.as_deref() != Some(loc.as_str()) {
-                        // Only claim a retry when there will be one: when the
-                        // locator IS the victim, the two lines would contradict
-                        // each other and `grep 'will retry'` would report a
-                        // retry that never happens.
-                        // Hours, not days: the base cooldown is an hour, so `/
-                        // 86_400` printed "will retry in 0d" — a line an operator
-                        // reads as "never" while the retry is in fact imminent.
-                        eprintln!(
-                            "  quarantining {loc} after {MAX_ATTEMPTS} transient failures \
-                             — will retry in {}h",
-                            QUARANTINE_SECS / 3_600
-                        );
-                    }
-                    if let Some(victim) = victim {
-                        // Holding this one pushed its author over their share.
-                        // The displaced locator leaves as a DECISION — it is
-                        // already out of the pending queue, so dropping it
-                        // silently would put it in no file at all.
-                        eprintln!(
-                            "  giving up on {victim} for good: {author} is at their \
-                             quarantine share"
-                        );
-                        seen.insert(victim.clone());
-                        append_seen(seen_path, &victim);
-                        pending.remove(&victim);
-                        let _ = decisions.record(
-                            &victim,
-                            Outcome::RetiredOverAuthorShare,
-                            &format!("{author} is at their quarantine share"),
-                            now_secs(),
-                        );
-                    }
+                    quarantine_locator(
+                        &mut quarantine,
+                        &mut pending,
+                        &mut seen,
+                        seen_path,
+                        &mut decisions,
+                        (&loc, kind, &author),
+                        &format!("{MAX_ATTEMPTS} transient failures"),
+                    );
                 }
             }
         }
@@ -4106,6 +4245,12 @@ fn run_once(
              placeholder (left queued, no retry burned)"
         );
     }
+    if placeholders_held > 0 {
+        eprintln!(
+            "{placeholders_held} locator(s) quarantined after {THIN_VERDICT_RUNS} \
+             missing-resource placeholders in a row (named individually above)"
+        );
+    }
     if refused > 0 {
         eprintln!(
             "{refused} locator(s) deferred as too thin \
@@ -4139,6 +4284,51 @@ fn run_once(
         cli.daily_max
     );
     Ok(())
+}
+
+/// Move a locator that has left the queue undecided into quarantine.
+///
+/// QUARANTINE, do not mark seen. Failing to REACH a locator is not a decision
+/// about it, and `crawler-seen.txt` is append-only and never re-read for retry, so
+/// marking it there excluded the site permanently. Held for `QUARANTINE_SECS`,
+/// then queued again.
+fn quarantine_locator(
+    quarantine: &mut Quarantine,
+    pending: &mut Pending,
+    seen: &mut HashSet<String>,
+    seen_path: &Path,
+    decisions: &mut DecisionLog,
+    (loc, kind, author): (&str, &'static str, &str),
+    why: &str,
+) {
+    let victim = quarantine.hold(loc, kind, author, now_secs());
+    if victim.as_deref() != Some(loc) {
+        // Only claim a retry when there will be one: when the locator IS the
+        // victim, the two lines would contradict each other and `grep 'will
+        // retry'` would report a retry that never happens.
+        // Hours, not days: the base cooldown is an hour, so `/ 86_400` printed
+        // "will retry in 0d", a line an operator reads as "never" while the retry
+        // is in fact imminent.
+        eprintln!(
+            "  quarantining {loc} after {why} — will retry in {}h",
+            QUARANTINE_SECS / 3_600
+        );
+    }
+    if let Some(victim) = victim {
+        // Holding this one pushed its author over their share. The displaced
+        // locator leaves as a DECISION: it is already out of the pending queue, so
+        // dropping it silently would put it in no file at all.
+        eprintln!("  giving up on {victim} for good: {author} is at their quarantine share");
+        seen.insert(victim.clone());
+        append_seen(seen_path, &victim);
+        pending.remove(&victim);
+        let _ = decisions.record(
+            &victim,
+            Outcome::RetiredOverAuthorShare,
+            &format!("{author} is at their quarantine share"),
+            now_secs(),
+        );
+    }
 }
 
 // ============================================================================
@@ -6319,11 +6509,19 @@ impl Page {
 
     /// Title and meta/OG description mined from the entry page's `<head>`, as one
     /// chunk. `None` if the head carries neither.
+    ///
+    /// Each is cut short. Visitors never see the description, and this comes first
+    /// in a text the model is shown only `LLM_TEXT_CHARS` of, so an uncapped one
+    /// could leave no room for what the page really shows.
     fn meta_summary(&self) -> Option<String> {
         let title = extract_tag(&self.html, "<title>", "</title>")
             .or_else(|| extract_meta(&self.html, "og:title"));
         let desc = extract_meta(&self.html, "description")
             .or_else(|| extract_meta(&self.html, "og:description"));
+        let cap =
+            |s: Option<String>, max: usize| s.map(|s| s.chars().take(max).collect::<String>());
+        let title = cap(title, MAX_META_TITLE_CHARS);
+        let desc = cap(desc, MAX_META_DESCRIPTION_CHARS);
         match (title, desc) {
             (None, None) => None,
             (Some(t), None) | (None, Some(t)) => Some(t),
@@ -6549,7 +6747,10 @@ fn fetch_site(
         // exist, so folding pages together would dilute it below the match
         // threshold and let a fallback through.
         if baselines.is_placeholder(cli, client, gw, registry, slug, &page.text) {
-            return Err(PlaceholderPage.into());
+            return Err(PlaceholderPage {
+                rendered: page.rendered,
+            }
+            .into());
         }
         // The walk asks for pages 1..N unconditionally, so a site with fewer pages
         // than that is asked for routes it does not have — precisely the case this
@@ -6568,6 +6769,10 @@ fn fetch_site(
     }
     Ok(page)
 }
+
+/// How much of a page's title and of its meta description the model is shown.
+const MAX_META_TITLE_CHARS: usize = 200;
+const MAX_META_DESCRIPTION_CHARS: usize = 500;
 
 /// Minimum visible characters before a page is worth describing.
 ///
@@ -7012,11 +7217,15 @@ fn render_page(
 
 /// "The app served its fallback content instead of the resource we asked for."
 ///
-/// Deterministic while the resource stays unavailable, so like [`TooThin`] it must not
-/// consume an attempt: the page becomes describable as soon as the site loads, and
-/// burning three retries would blacklist a real site forever.
+/// Deterministic while the resource stays unavailable, so like [`TooThin`] it does not
+/// consume an attempt: the page becomes describable as soon as the site loads. A run
+/// of them ends in quarantine, never straight in the seen file, which would exclude a
+/// real site forever (see [`Pending::record_placeholder`]).
 #[derive(Debug)]
-struct PlaceholderPage;
+struct PlaceholderPage {
+    /// Carried from [`Page::rendered`]; only a genuine render counts.
+    rendered: bool,
+}
 
 impl std::fmt::Display for PlaceholderPage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -7684,6 +7893,8 @@ fn crawl_river_room(
         .clone()
         .unwrap_or_else(|| default_state_path(cli, "crawler-mirror-cursor.txt"));
     let cursor = read_cursor(&cursor_path, owner_vk_b58);
+    // First, so that an author's older links keep their place ahead of new ones.
+    let mut captured = pending.retry_deferred(seen);
 
     let msgs = match mirror::messages_since(&cli.mirror_db, owner_vk_b58, cursor, MIRROR_BATCH) {
         Ok(Ok(m)) => m,
@@ -7694,18 +7905,17 @@ fn crawl_river_room(
                 "river-room {owner_vk_b58}: mirror unusable, skipping -- {}",
                 unusable.0
             );
-            return 0;
+            return captured;
         }
         Err(e) => {
             eprintln!("river-room {owner_vk_b58}: could not read mirror: {e:#}");
-            return 0;
+            return captured;
         }
     };
     if msgs.is_empty() {
-        return 0;
+        return captured;
     }
 
-    let mut captured = 0usize;
     let mut highest = cursor;
     let mut blocked = false;
     for m in &msgs {
@@ -7725,29 +7935,22 @@ fn crawl_river_room(
             if seen.contains(&loc) || pending.contains(&loc) {
                 continue;
             }
-            if pending.add(&loc, kind, &m.author_id) {
-                captured += 1;
-            } else {
-                // REFUSED for capacity (per-author cap, or the global cap with
-                // eviction also failing) -- not deduped. The locator is not
-                // recorded anywhere.
-                all_placed = false;
+            match pending.try_add(&loc, kind, &m.author_id) {
+                Placed::Added => captured += 1,
+                Placed::AlreadyQueued => {}
+                // Only this author may pay for their own backlog. The link waits
+                // on disk and the cursor moves on: holding it here would stop the
+                // room being read for everyone, since a pass reads only
+                // MIRROR_BATCH messages past it.
+                Placed::AuthorFull => pending.defer(&loc, kind, &m.author_id),
+                // Recorded nowhere, and no one author's doing.
+                Placed::QueueFull => all_placed = false,
             }
         }
-        // Do NOT advance past a message whose links we failed to place.
-        //
-        // `Pending`'s own doc comment is explicit that "deferring without
-        // recording it is a delayed silent drop, not a deferral" -- and the old
-        // full-room-rescan design honoured that by re-seeing every live message
-        // every run, so a capacity-refused link was retried until quota freed.
-        // A cursor that advanced unconditionally would reintroduce exactly that
-        // silent drop by a different route, and a worse one: the message is
-        // sitting durably in the mirror the whole time, just never looked at
-        // again.
-        //
-        // Once blocked we keep SCANNING (later captures are still worth having,
-        // and re-reading them next run is deduped) but stop moving the cursor,
-        // so the refused message is re-read once there is room.
+        // Do NOT advance past a message with a link that was recorded nowhere: that
+        // is a silent drop, since the message is never looked at again. Once blocked
+        // we keep SCANNING (later captures are still worth having, and re-reading
+        // them next run is deduped) but stop moving the cursor.
         if !all_placed {
             blocked = true;
         }
@@ -7755,10 +7958,14 @@ fn crawl_river_room(
             highest = m.seq;
         }
     }
-    // Advance ONLY after the captures are in `pending`, which `run_once`
-    // persists before spending a token. A crash between the two re-reads the
-    // same window next run; dedup makes that harmless. Advancing first would
-    // lose links permanently.
+    // Advance ONLY once the captures are on disk. A crash between the two writes
+    // re-reads the same window next run, and dedup makes that harmless. Advancing
+    // first would lose links permanently. `run_once` saves again and stops the run
+    // if that fails too.
+    if !pending.save() {
+        eprintln!("river-room {owner_vk_b58}: links not saved; cursor left at {cursor}");
+        return captured;
+    }
     if let Err(e) = write_cursor(&cursor_path, owner_vk_b58, highest) {
         eprintln!(
             "river-room {owner_vk_b58}: WARNING could not persist cursor ({e:#}); \
@@ -9250,6 +9457,22 @@ fn redact_secrets(s: &str) -> String {
     rebuilt
 }
 
+/// The part of a page's text that the model is shown.
+fn llm_page_text(text: &str) -> String {
+    // Bound input BEFORE redaction so a multi-page walk cannot hand megabytes of
+    // text to the redactor. `MAX_HREF_INPUT_LEN` (2048) of extra headroom ensures
+    // a long invitation URL starting near `LLM_TEXT_CHARS` is redacted intact
+    // before the final char-boundary cut to `LLM_TEXT_CHARS`.
+    let pre_bounded: String = text
+        .chars()
+        .take(LLM_TEXT_CHARS + MAX_HREF_INPUT_LEN)
+        .collect();
+    redact_secrets(&pre_bounded)
+        .chars()
+        .take(LLM_TEXT_CHARS)
+        .collect()
+}
+
 /// Describe and safety-rate a page with the LLM.
 ///
 /// `usage` is set as soon as a request is about to go out, with a
@@ -9270,17 +9493,7 @@ fn describe_llm(
     usage: &mut Option<Usage>,
     system: &str,
 ) -> Result<Described> {
-    // Bound input BEFORE redaction so a multi-page walk cannot hand megabytes of
-    // text to the redactor. `MAX_HREF_INPUT_LEN` (2048) of extra headroom ensures
-    // a long invitation URL starting near `LLM_TEXT_CHARS` is redacted intact
-    // before the final char-boundary cut to `LLM_TEXT_CHARS`.
-    let pre_bounded: String = text
-        .chars()
-        .take(LLM_TEXT_CHARS + MAX_HREF_INPUT_LEN)
-        .collect();
-    let redacted_text = redact_secrets(&pre_bounded);
-    let truncated: String = redacted_text.chars().take(LLM_TEXT_CHARS).collect();
-    let user = describe_user_text(&bare_locator(url), &truncated);
+    let user = describe_user_text(&bare_locator(url), &llm_page_text(text));
     // Estimated BEFORE the request, so that every way out of this function from
     // here on carries a charge.
     let prompt_chars = system.chars().count() + user.chars().count();
@@ -13962,9 +14175,9 @@ mod tests {
     /// A placeholder or cut-short walk is "not seen", never a strike.
     #[test]
     fn screened_refusals_are_inconclusive_and_other_errors_are_not() {
-        assert!(refusal_inconclusive(&PlaceholderPage.into()).is_some());
+        assert!(refusal_inconclusive(&PlaceholderPage { rendered: true }.into()).is_some());
         assert!(refusal_inconclusive(&TruncatedWalk.into()).is_some());
-        let wrapped = anyhow::Error::from(PlaceholderPage).context("rendering");
+        let wrapped = anyhow::Error::from(PlaceholderPage { rendered: true }).context("rendering");
         assert!(refusal_inconclusive(&wrapped).is_some());
         assert!(refusal_inconclusive(&anyhow!("connection refused")).is_none());
     }
@@ -18307,22 +18520,40 @@ mod tests {
         let branch = strip_comments(&production[body_start..end]);
 
         assert!(
-            branch.contains("quarantine.hold("),
+            branch.contains("quarantine_locator("),
             "a transient give-up must quarantine the locator for a later retry"
         );
+        // So must a run of placeholder results, which has left the queue too.
+        let held = production
+            .split("if pending.record_placeholder(&loc, missing.rendered) {")
+            .nth(1)
+            .and_then(|rest| rest.split("} else {").next())
+            .expect("repeated placeholders must leave the queue");
+        assert!(strip_comments(held).contains("quarantine_locator("));
+        let helper = production
+            .split("\nfn quarantine_locator(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("quarantine_locator exists");
+        let helper = strip_comments(helper);
+        assert!(helper.contains("quarantine.hold("));
         // THIS locator must not be marked seen. The branch may mark a DIFFERENT
         // one — `hold` returns a locator displaced by its author's share, which
         // is already out of the pending queue and so has to leave as a decision
         // rather than be dropped into no file at all. So the needles name `loc`
         // specifically rather than banning the call outright.
         assert!(
-            !branch.contains("append_seen(seen_path, &loc)") && !branch.contains("seen.insert(loc"),
+            [&branch, &helper].iter().all(|code| {
+                !code.contains("append_seen(seen_path, &loc)")
+                    && !code.contains("append_seen(seen_path, loc)")
+                    && !code.contains("seen.insert(loc")
+            }),
             "a transient give-up must NOT write ITS OWN locator to the permanent \
              seen file — it is never re-read for retry, so that loses the site \
              for good"
         );
         assert!(
-            branch.contains("append_seen(seen_path, &victim)"),
+            helper.contains("append_seen(seen_path, &victim)"),
             "a locator displaced by the author-share cap must leave as a decision; \
              dropping it silently puts it in no file at all"
         );
@@ -18502,35 +18733,216 @@ mod tests {
         );
     }
 
-    /// THE regression for the cursor's worst failure mode.
-    ///
-    /// `Pending::add` returns false for CAPACITY (per-author cap, or the global
-    /// cap when eviction also fails), not only for duplicates. If the cursor
-    /// advanced past such a message, its link would never be captured and never
-    /// re-read -- a permanent silent drop, of exactly the kind `Pending`'s own
-    /// doc comment says must never happen. The old full-room-rescan design was
-    /// immune because it re-saw every live message every run.
-    ///
-    /// Source-scraped: `crawl_river_room` needs a populated mirror and a live
-    /// queue, so the behaviour is pinned at its decision point instead.
+    /// One pass of the room crawl over a mirror fixture, as its own run: the queue
+    /// is loaded from disk and nothing else carries over. Returns the cursor.
+    fn room_pass(mirror: &Path, pending: &mut Pending, cursor: &Path) -> i64 {
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--sources",
+            "unused",
+            "--mirror-db",
+            mirror.to_str().unwrap(),
+            "--mirror-cursor",
+            cursor.to_str().unwrap(),
+        ]);
+        let registry = AppRegistryView {
+            apps: Vec::new(),
+            all_named_containers: HashSet::new(),
+        };
+        crawl_river_room(&cli, "room", &HashSet::new(), pending, &registry);
+        read_cursor(cursor, "room")
+    }
+
+    fn room_mirror(msgs: &[(i64, String, String)]) -> tempfile::NamedTempFile {
+        let rows: Vec<(i64, &str, &str, i64)> = msgs
+            .iter()
+            .map(|(seq, author, text)| (*seq, author.as_str(), text.as_str(), 0))
+            .collect();
+        mirror::tests::fixture(1, &mirror::tests::now_rfc3339(), &rows)
+    }
+
+    /// A member at their queue limit must cost nobody else anything: the room is
+    /// still read to its end, everyone else's links are queued, and the link that
+    /// did not fit is queued once its author has room.
     #[test]
-    fn the_cursor_does_not_advance_past_links_it_failed_to_place() {
-        let src = strip_comments(include_str!("main.rs"));
-        let at = src
-            .find("fn crawl_river_room(")
-            .expect("crawl_river_room exists");
-        let body = &src[at..];
-        let end = body.find("\nfn ").map(|e| at + e).unwrap_or(src.len());
-        let body = &src[at..end];
-        assert!(
-            !body.contains("highest = highest.max(m.seq);"),
-            "the cursor must NOT advance unconditionally -- that silently drops \
-             any link refused for capacity"
+    fn one_members_backlog_does_not_stop_the_room_being_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (queue, cursor) = (dir.path().join("pending"), dir.path().join("cursor"));
+        let busy = MAX_PENDING_PER_AUTHOR as i64 + 1;
+        let mut msgs: Vec<(i64, String, String)> = (1..=busy)
+            .map(|n| (n, "BUSY".into(), format!("see freenet:{ID}/busy{n}")))
+            .collect();
+        // More than one batch past the message that did not fit.
+        let last = busy + MIRROR_BATCH as i64 + 100;
+        msgs.extend((busy + 1..=last).map(|n| {
+            let author = format!("OTHER{}", n % 10);
+            (n, author, format!("see freenet:{ID}/other{n}"))
+        }));
+        let mirror = room_mirror(&msgs);
+
+        let mut reached = 0;
+        for _ in 0..3 {
+            let mut p = Pending::load(&queue);
+            reached = room_pass(mirror.path(), &mut p, &cursor);
+        }
+        assert_eq!(reached, last, "the room must be read to its end");
+
+        let mut p = Pending::load(&queue);
+        for n in busy + 1..=last {
+            assert!(p.contains(&format!("freenet:{ID}/other{n}")), "message {n}");
+        }
+        let waiting = format!("freenet:{ID}/busy{busy}");
+        assert_eq!(p.per_author["BUSY"], MAX_PENDING_PER_AUTHOR);
+        assert!(!p.contains(&waiting), "the author's own limit still holds");
+
+        p.remove(&format!("freenet:{ID}/busy1"));
+        room_pass(mirror.path(), &mut p, &cursor);
+        assert!(p.save()); // as `run_once` does after discovery
+        let p = Pending::load(&queue);
+        assert!(p.contains(&waiting), "queued once its author has room");
+        assert_eq!(p.deferred_len(), 0);
+    }
+
+    /// A link recorded nowhere must be read again, so the cursor stays before it.
+    /// The queue evicts to make room, so the refusal has to be forced here.
+    #[test]
+    fn the_cursor_stays_before_a_link_the_whole_queue_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor = dir.path().join("cursor");
+        let mirror = room_mirror(&[
+            (1, "A".into(), "no link".into()),
+            (2, "A".into(), format!("freenet:{ID}/refused")),
+            (3, "A".into(), "no link".into()),
+        ]);
+        let mut p = Pending::load(&dir.path().join("pending"));
+        for n in 0..MAX_PENDING_TOTAL {
+            p.insert_raw(format!("freenet:{ID}/{n}"), "site", "X".into(), 0, None);
+        }
+        p.per_author.clear(); // nobody to evict from
+        assert_eq!(room_pass(mirror.path(), &mut p, &cursor), 1);
+    }
+
+    /// If the links could not be written down, the cursor must not say they were.
+    #[test]
+    fn the_cursor_stays_put_when_the_queue_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor = dir.path().join("cursor");
+        let mirror = room_mirror(&[(1, "A".into(), format!("freenet:{ID}/a"))]);
+        let mut p = Pending::load(&dir.path().join("missing-dir/pending"));
+        assert_eq!(room_pass(mirror.path(), &mut p, &cursor), 0);
+    }
+
+    /// Waiting links are bounded per author and in all, and one author filling the
+    /// whole list loses their own, not another's.
+    #[test]
+    fn waiting_links_are_bounded_at_the_cost_of_whoever_has_most() {
+        let f = TmpFile::new("deferred-bounds");
+        let mut p = Pending::load(f.path());
+        let link = |a: usize, n: usize| format!("freenet:{ID}/{a}-{n}");
+        for n in 0..MAX_DEFERRED_PER_AUTHOR + 5 {
+            p.defer(&link(0, n), "site", "A0");
+        }
+        p.defer(&link(0, 0), "site", "A0"); // a repeat is not a loss
+        assert_eq!(p.deferred_len(), MAX_DEFERRED_PER_AUTHOR);
+        assert_eq!(p.deferred_dropped, 5);
+
+        for a in 1..10 {
+            for n in 0..MAX_DEFERRED_PER_AUTHOR - 1 {
+                p.defer(&link(a, n), "site", &format!("A{a}"));
+            }
+        }
+        for n in 0..20 {
+            p.defer(&link(99, n), "site", "SMALL");
+        }
+        assert_eq!(p.deferred_len(), MAX_DEFERRED_TOTAL);
+        assert_eq!(p.deferred["SMALL"].len(), 20);
+        assert_eq!(p.deferred["A0"][0].0, link(0, 0), "the oldest are kept");
+
+        assert!(p.save());
+        let back = Pending::load(f.path());
+        assert_eq!(back.deferred, p.deferred, "it survives a restart unchanged");
+        assert_eq!(back.len(), 0, "waiting links are not queued ones");
+    }
+
+    /// A link one member has waiting is queued at once when another posts it, and
+    /// the waiting copy is forgotten, as is one that has been decided meanwhile.
+    #[test]
+    fn a_waiting_link_does_not_block_or_outlive_the_same_link_elsewhere() {
+        let f = TmpFile::new("deferred-same");
+        let mut p = Pending::load(f.path());
+        let (a, b, c) = (
+            format!("freenet:{ID}/a"),
+            format!("freenet:{ID}/b"),
+            format!("freenet:{ID}/c"),
         );
-        assert!(
-            body.contains("blocked = true;") && body.contains("if !blocked {"),
-            "a message with an unplaced link must stop the cursor advancing"
+        for loc in [&a, &b, &c] {
+            p.defer(loc, "site", "BUSY");
+        }
+        assert!(p.add(&a, "site", "OTHER"));
+        let decided = HashSet::from([b.clone()]);
+        assert_eq!(p.retry_deferred(&decided), 1);
+        assert!(p.contains(&c) && !p.contains(&b));
+        assert_eq!(p.per_author["OTHER"], 1);
+        assert_eq!(p.deferred_len(), 0);
+    }
+
+    /// A link to a resource the app does not have must not hold its author's share
+    /// of the queue for ever: after three genuine renders in a row it goes to
+    /// quarantine, which retries it, and never to the permanent seen file.
+    #[test]
+    fn repeated_placeholders_leave_the_queue_for_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("pending");
+        let seen_path = dir.path().join("seen");
+        let loc = format!("freenet:{ID}/missing");
+        let mut p = Pending::load(&queue);
+        assert!(p.add(&loc, "site", "A"));
+        assert!(!p.record_placeholder(&loc, true));
+        // A thin page in between is a different answer and starts the count again.
+        assert!(!p.record_thin(&loc, ThinPrint::of("x", 1)));
+        for run in 1..=THIN_VERDICT_RUNS {
+            assert!(p.save());
+            p = Pending::load(&queue); // each strike is a separate run
+            for _ in 0..5 {
+                let counted = p.record_placeholder(&loc, false);
+                assert!(!counted, "a renderer failure is not a strike");
+            }
+            assert_eq!(p.record_placeholder(&loc, true), run == THIN_VERDICT_RUNS);
+        }
+        assert!(!p.contains(&loc));
+        assert_eq!(p.per_author["A"], 0, "the author gets the place back");
+
+        let mut seen = HashSet::new();
+        let (mut q, _, _) = Quarantine::load(&dir.path().join("quarantine"), 0, &seen);
+        quarantine_locator(
+            &mut q,
+            &mut p,
+            &mut seen,
+            &seen_path,
+            &mut DecisionLog::open(&dir.path().join("decisions")),
+            (&loc, "site", "A"),
+            "test",
         );
+        assert!(q.entries.contains_key(&loc));
+        assert!(seen.is_empty() && !seen_path.exists());
+    }
+
+    /// A long description that visitors never see must not use up the text the
+    /// model is shown: what the page shows has to be rated too.
+    #[test]
+    fn a_long_title_and_description_leave_room_for_the_visible_text() {
+        let long = "harmless ".repeat(800);
+        let page = Page {
+            html: format!("<title>{long}</title><meta name=\"description\" content=\"{long}\">"),
+            text: "WHAT VISITORS SEE".into(),
+            extra_pages: Vec::new(),
+            extra_texts: Vec::new(),
+            truncated: false,
+            rendered: true,
+        };
+        let shown = llm_page_text(&page.text_for_classification());
+        assert!(shown.contains("WHAT VISITORS SEE"));
+        assert!(shown.starts_with("harmless"), "the title is still shown");
     }
 
     #[test]
@@ -18539,7 +18951,6 @@ mod tests {
         for pin in [
             "fn a_curated_source_line_that_does_not_normalise_is_skipped",
             "fn the_room_crawl_reads_the_mirror_and_maps_locators",
-            "fn the_cursor_does_not_advance_past_links_it_failed_to_place",
             "fn a_dot_segment_hidden_in_a_freenet_locators_query_or_fragment_is_refused",
             "fn a_hub_that_does_not_normalise_is_refused_not_crawled_raw",
             "fn the_probe_handle_is_fresh_every_run",
