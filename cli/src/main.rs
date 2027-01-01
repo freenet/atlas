@@ -1510,7 +1510,7 @@ async fn add(
 /// Validate locally BEFORE signing and sending, then sign with the online key.
 ///
 /// Shared by `add` and `update` so the pre-flight cannot be wired into one and
-/// forgotten on the other. The contract enforces the same rules, but a rejection
+/// forgotten on the other. The contract enforces its structural rules, but a rejection
 /// there arrives as an opaque `InvalidUpdateWithInfo` from the node; checking
 /// here names the offending field.
 fn signed_live_record(entry: IndexEntry, online: &SigningKey) -> Result<SignedRecord> {
@@ -1528,20 +1528,28 @@ fn signed_live_record(entry: IndexEntry, online: &SigningKey) -> Result<SignedRe
 /// Refuse a `.`/`..` segment in the path, query or fragment taken separately.
 ///
 /// A URL parser ends the path at the first `?` or `#`, so a segment can end there
-/// as well as at a slash. The crawler checks the components the same way before
-/// it accepts a link (`normalize_contract_target`).
+/// as well as at a slash. This splits where the crawler does
+/// (`normalize_contract_target`), so a link the crawler accepted is not refused
+/// here. Trailing spaces are ignored because a URL parser drops them.
 fn check_path_components(locator: &Locator) -> Result<()> {
     let path = match locator {
         Locator::Freenet { path, .. } | Locator::AppResource { path, .. } => path,
         Locator::External { .. } => return Ok(()),
     };
-    if path
-        .split(['?', '#'])
+    let (before_fragment, fragment) = split_or_empty(path.trim_end_matches(' '), '#');
+    let (path_only, query) = split_or_empty(before_fragment, '?');
+    if [path_only, query, fragment]
+        .into_iter()
         .any(atlas_common::path::has_dot_segment)
     {
         bail!("locator path {path:?} contains a `.`/`..` segment (in any encoding)");
     }
     Ok(())
+}
+
+/// `s` up to the first `sep`, and what follows it (empty if there is none).
+fn split_or_empty(s: &str, sep: char) -> (&str, &str) {
+    s.split_once(sep).unwrap_or((s, ""))
 }
 
 /// `Classification::classifier` for a judgement made by a person running
@@ -2382,6 +2390,7 @@ fn parse_locator(s: &str) -> Result<Locator> {
             path: after[res_end..].to_string(),
         };
         loc.check().map_err(|e| anyhow!("{e}"))?;
+        check_path_components(&loc)?;
         return Ok(loc);
     }
     if let Some(rest) = s.strip_prefix("freenet:") {
@@ -2395,6 +2404,7 @@ fn parse_locator(s: &str) -> Result<Locator> {
             path: rest[id_end..].to_string(),
         };
         loc.check().map_err(|e| anyhow!("{e}"))?;
+        check_path_components(&loc)?;
         Ok(loc)
     } else if s.starts_with("https://") || s.starts_with("http://") {
         // Atlas indexes Freenet, not the web. The crawler stopped capturing
@@ -3702,9 +3712,18 @@ mod tests {
                 "/.%2e#x",
                 "/%252e%252e?x",
                 "/a?..#x",
+                "/.. ",
+                "/a?b#.. ",
             ] {
                 let err = sign_path(bad, app).expect_err(bad);
                 assert!(err.to_string().contains("segment"), "{bad:?}: {err}");
+                // `add` must also refuse it while parsing, before it uses the network.
+                let uri = if app {
+                    format!("app:delta/AmcVD92D3U{bad}")
+                } else {
+                    format!("freenet:{ID_A}{bad}")
+                };
+                assert!(parse_locator(&uri).is_err(), "{uri:?} should be rejected");
             }
             for ok in [
                 "",
@@ -3716,6 +3735,8 @@ mod tests {
                 "/v1.2#x",
                 "/a?v=..",
                 "/#AmcVD92D3U/2/links",
+                // Not a path any more once in the fragment; the crawler accepts it.
+                "/#a?..",
             ] {
                 sign_path(ok, app).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
             }
