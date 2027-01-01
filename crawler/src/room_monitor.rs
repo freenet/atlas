@@ -222,6 +222,8 @@ pub(crate) enum RoomInspectJson {
     },
     Excluded {
         reason: String,
+        #[serde(default)]
+        configuration_version: Option<u32>,
     },
     Eligible {
         name: String,
@@ -253,6 +255,15 @@ struct RoomChunkProgress {
     fingerprint: String,
     chunks_passed: usize,
     updated_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DelistedRoom {
+    /// Newest owner-signed configuration version the room was excluded at, or 0.
+    /// A node can serve an older copy of a room, and one from before the owner
+    /// stopped listing it must not bring the room back.
+    excluded_at: u32,
+    next_check: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,8 +304,10 @@ impl RoomRefusal {
 ///   refusal/delisting cooldown preventing re-discovery and re-indexing of a
 ///   refused or NSFW-delisted room, and the snapshot that was refused, which
 ///   stays refused for `UNCHANGED_ROOM_REFUSAL_SECS`
-/// - `delisted\t<locator>\t<next_check>`: room that `room-refresh` delisted, for
-///   example because its owner stopped listing it, and when to look at it again
+/// - `delisted\t<locator>\t<configuration_version>\t<next_check>`: room that
+///   `room-refresh` delisted, for example because its owner stopped listing it, the
+///   newest configuration it was excluded at (0 if unknown), and when to look at it
+///   again
 /// - `cap\t<owner>\t<ts1,ts2,...>`: rolling 24h timestamps of genuinely new
 ///   discovery candidates accepted from each healthy indexed source room
 #[derive(Default)]
@@ -308,7 +321,7 @@ pub(crate) struct RoomMonitorState {
     flagged_not_general: HashMap<String, u64>,
     failures: HashMap<String, RoomContentFailure>,
     refusals: HashMap<String, RoomRefusal>,
-    delisted: HashMap<String, u64>,
+    delisted: HashMap<String, DelistedRoom>,
     daily_caps: HashMap<String, Vec<u64>>,
     staged_caps: HashMap<String, Vec<u64>>,
     dirty: bool,
@@ -493,9 +506,17 @@ impl RoomMonitorState {
                         st.dirty = true;
                     }
                 }
-                ["delisted", loc, next_s] => {
-                    if let Ok(next) = next_s.parse::<u64>() {
-                        st.delisted.insert((*loc).to_string(), next);
+                ["delisted", loc, version_s, next_s] => {
+                    if let (Ok(excluded_at), Ok(next_check)) =
+                        (version_s.parse::<u32>(), next_s.parse::<u64>())
+                    {
+                        st.delisted.insert(
+                            (*loc).to_string(),
+                            DelistedRoom {
+                                excluded_at,
+                                next_check,
+                            },
+                        );
                     } else {
                         eprintln!(
                             "warn: {}:{} malformed delisted line",
@@ -582,8 +603,11 @@ impl RoomMonitorState {
                 None => format!("refusal\t{loc}\t{until}\n"),
             });
         }
-        for (loc, next) in &self.delisted {
-            lines.push(format!("delisted\t{loc}\t{next}\n"));
+        for (loc, d) in &self.delisted {
+            lines.push(format!(
+                "delisted\t{loc}\t{}\t{}\n",
+                d.excluded_at, d.next_check
+            ));
         }
         for (owner, ts) in &self.daily_caps {
             if ts.is_empty() {
@@ -798,6 +822,7 @@ impl RoomMonitorState {
             self.flagged.len(),
             self.flagged_not_general.len(),
             self.failures.len(),
+            self.delisted.len(),
         );
         self.rooms.retain(|loc, _| live_room_locators.contains(loc));
         self.attempted
@@ -808,6 +833,10 @@ impl RoomMonitorState {
             .retain(|loc, _| live_room_locators.contains(loc));
         self.failures
             .retain(|loc, _| live_room_locators.contains(loc));
+        // Listed after all (the publish failed, or a curator added the room), so
+        // that a later `atlasctl remove` is not undone.
+        self.delisted
+            .retain(|loc, _| !live_room_locators.contains(loc));
         // NOTE: `progress` is NOT pruned against `live_room_locators` so a
         // not-yet-indexed room deferred mid-chunk in Phase 2 keeps its checkpoint
         // until it is indexed, refused, or expires (`ROOM_PROGRESS_TTL_SECS`).
@@ -817,6 +846,7 @@ impl RoomMonitorState {
             self.flagged.len(),
             self.flagged_not_general.len(),
             self.failures.len(),
+            self.delisted.len(),
         );
         if after != before {
             self.dirty = true;
@@ -833,16 +863,25 @@ impl RoomMonitorState {
             },
         );
         self.progress.remove(locator);
-        // The refusal brings the room back by itself when it lapses.
-        self.delisted.remove(locator);
         self.dirty = true;
     }
 
-    /// Look at a room that `room-refresh` delisted again at `next_check`. This
-    /// lasts until the room is indexed or refused, or cannot be indexed at all.
-    fn record_delisted(&mut self, locator: &str, next_check: u64) {
-        self.delisted.insert(locator.to_string(), next_check);
+    /// Look at a room that `room-refresh` delisted again after
+    /// `DELISTED_ROOM_RECHECK_SECS`, and so on until it is indexed. `excluded_at`
+    /// is the configuration version it was excluded at now, if known.
+    fn record_delisted(&mut self, locator: &str, excluded_at: Option<u32>, now: u64) {
+        let d = self.delisted.entry(locator.to_string()).or_default();
+        d.excluded_at = d.excluded_at.max(excluded_at.unwrap_or(0));
+        d.next_check = now.saturating_add(DELISTED_ROOM_RECHECK_SECS);
         self.dirty = true;
+    }
+
+    /// Whether a room read at `version` is from before it was last excluded. Equal
+    /// is not older: the reader may have learned to read that configuration.
+    fn predates_delisting(&self, locator: &str, version: Option<u32>) -> bool {
+        self.delisted
+            .get(locator)
+            .is_some_and(|d| version.unwrap_or(0) < d.excluded_at)
     }
 
     fn forget_delisted(&mut self, locator: &str) {
@@ -856,8 +895,8 @@ impl RoomMonitorState {
         let mut due: Vec<(u64, &String)> = self
             .delisted
             .iter()
-            .filter(|(_, next)| **next <= now)
-            .map(|(loc, next)| (*next, loc))
+            .filter(|(_, d)| d.next_check <= now)
+            .map(|(loc, d)| (d.next_check, loc))
             .collect();
         due.sort();
         due.truncate(MAX_DELISTED_ROOM_RECHECKS);
@@ -1244,7 +1283,7 @@ where
             }
             return Ok(Verdict::Refused);
         }
-        RoomInspectJson::Excluded { reason } => {
+        RoomInspectJson::Excluded { reason, .. } => {
             // Mutable owner setting (`listed == false`, `listed == None`,
             // `Private`, etc.): fail transiently so the room enters quarantine
             // backoff rather than `crawler-seen.txt` and is picked up once its
@@ -1259,6 +1298,13 @@ where
             ..
         } => (text, truncated, configuration_version),
     };
+
+    if room_monitor
+        .as_deref()
+        .is_some_and(|rm| rm.predates_delisting(canon_loc, expected_config_version))
+    {
+        bail!("read a copy of room {canon_loc} from before it was delisted");
+    }
 
     if truncated {
         bail!(
@@ -1406,10 +1452,12 @@ impl std::fmt::Display for RoomRefreshFailed {
 
 impl std::error::Error for RoomRefreshFailed {}
 
-/// The locators of the rooms that `room-refresh` says it delisted, from its
-/// `<owner key>: delist "<title>": <reason>` lines. A line for a delisting it held
-/// back starts with `held back: ` instead of the key, so it does not match.
-fn rooms_delisted_by_refresh(stdout: &str) -> Vec<String> {
+/// The rooms that `room-refresh` says it delisted, as locator and configuration
+/// version, from its `<owner key>: delist "<title>": <reason> (configuration <n>)`
+/// lines. A line for a delisting it held back starts with `held back: ` instead of
+/// the key, so it does not match. Older versions of `atlasctl` leave out the
+/// configuration.
+fn rooms_delisted_by_refresh(stdout: &str) -> Vec<(String, Option<u32>)> {
     stdout
         .lines()
         .filter_map(|line| line.split_once(": "))
@@ -1418,7 +1466,12 @@ fn rooms_delisted_by_refresh(stdout: &str) -> Vec<String> {
                 && (32..=44).contains(&owner.len())
                 && owner.chars().all(is_base58)
         })
-        .map(|(owner, _)| format!("app:river/{owner}"))
+        .map(|(owner, note)| {
+            let version = note
+                .rsplit_once(" (configuration ")
+                .and_then(|(_, v)| v.strip_suffix(')')?.parse().ok());
+            (format!("app:river/{owner}"), version)
+        })
         .collect()
 }
 
@@ -1476,8 +1529,8 @@ pub(crate) fn record_room_refresh_result(
             .downcast_ref::<RoomRefreshFailed>()
             .map_or("", |f| f.stdout.as_str()),
     };
-    for loc in rooms_delisted_by_refresh(stdout) {
-        room_monitor.record_delisted(&loc, now.saturating_add(DELISTED_ROOM_RECHECK_SECS));
+    for (loc, version) in rooms_delisted_by_refresh(stdout) {
+        room_monitor.record_delisted(&loc, version, now);
     }
     match res {
         Ok(outcome) => {
@@ -1527,19 +1580,26 @@ pub(crate) fn recheck_delisted_rooms(
     let mut queued = 0usize;
     for loc in monitor.due_delisted(now) {
         let owner = loc.strip_prefix("app:river/").unwrap_or(&loc);
-        // Kept until the room is indexed or refused, so that a failure on the way
-        // there only means another look later.
-        monitor.record_delisted(&loc, now.saturating_add(DELISTED_ROOM_RECHECK_SECS));
+        // Kept until the room is indexed, so that whatever stops it on the way there
+        // only means another look later.
+        monitor.record_delisted(&loc, None, now);
         match inspect_room_via_atlasctl_with_options(cli, owner, false) {
-            Ok(RoomInspectJson::Eligible { .. }) => {
+            Ok(RoomInspectJson::Eligible {
+                configuration_version,
+                ..
+            }) => {
+                if monitor.predates_delisting(&loc, configuration_version) {
+                    eprintln!("read a copy of delisted room {loc} from before it was delisted");
+                    continue;
+                }
                 if let Err(err) = remove_from_seen(seen_path, seen, &loc, registry) {
                     eprintln!(
                         "warn: could not remove {loc} from {}: {err:#}",
                         seen_path.display()
                     );
                 }
-                // In quarantine it already has a retry coming.
-                if quarantine.held().any(|held| held == loc) {
+                // Refused or in quarantine, it already has another try coming.
+                if monitor.is_refused(&loc, now) || quarantine.held().any(|held| held == loc) {
                     continue;
                 }
                 if let Some((loc, kind)) = normalize_href(&loc) {
@@ -1549,7 +1609,10 @@ pub(crate) fn recheck_delisted_rooms(
                     }
                 }
             }
-            Ok(RoomInspectJson::Excluded { .. }) => {}
+            Ok(RoomInspectJson::Excluded {
+                configuration_version,
+                ..
+            }) => monitor.record_delisted(&loc, configuration_version, now),
             Ok(
                 RoomInspectJson::AlreadyIndexed { .. }
                 | RoomInspectJson::InvalidOwner { .. }
@@ -1930,7 +1993,7 @@ where
                 index_version,
                 truncated,
             ),
-            Ok(RoomInspectJson::Excluded { reason }) => {
+            Ok(RoomInspectJson::Excluded { reason, .. }) => {
                 eprintln!(
                     "  room monitor: {} currently excluded ({}); stopping link vouching",
                     e.locator,
@@ -3378,7 +3441,8 @@ JSON
             "HHkqjb6Lz5LTb9qDK9khn76uQewBLXfVKpB41RQjrPx7",
         );
         let stdout = format!(
-            "{a}: delist \"Italiani\": room is not listed for discovery\n\
+            "{a}: delist \"Italiani\": room is not listed for discovery (configuration 13)\n\
+             {a}: delist \"(configuration 9)\": room is private\n\
              {b}: \"delist me: delist x\" is up to date\n\
              {b}: tombstone duplicate subject 2Nq\n\
              held back: {b}: delist \"B\": room configuration cannot be read\n\
@@ -3386,7 +3450,10 @@ JSON
         );
         assert_eq!(
             rooms_delisted_by_refresh(&stdout),
-            [format!("app:river/{a}")]
+            [
+                (format!("app:river/{a}"), Some(13)),
+                (format!("app:river/{a}"), None)
+            ]
         );
 
         // The publish can go through although `room-refresh` reports an error, so
@@ -3406,9 +3473,23 @@ JSON
         assert!(rm.due_delisted(due - 1).is_empty());
         assert_eq!(rm.due_delisted(due), [format!("app:river/{a}")]);
 
-        // A refusal brings the room back by itself, so it takes over.
-        rm.record_refusal(&format!("app:river/{a}"), "fp", due, 10);
+        assert!(rm.predates_delisting(&format!("app:river/{a}"), Some(12)));
+
+        // Listed after all, so there is nothing to bring back.
+        rm.prune_rooms(&HashSet::from([format!("app:river/{a}")]));
         assert!(rm.due_delisted(due).is_empty());
+    }
+
+    #[test]
+    fn only_the_longest_overdue_delisted_rooms_are_looked_at_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rm = RoomMonitorState::load(&dir.path().join("rm.txt"), 0).unwrap();
+        for at in 0..MAX_DELISTED_ROOM_RECHECKS as u64 + 2 {
+            rm.record_delisted(&format!("room{at:02}"), None, 100 - at);
+        }
+        let due = rm.due_delisted(100 + DELISTED_ROOM_RECHECK_SECS);
+        assert_eq!(due.len(), MAX_DELISTED_ROOM_RECHECKS);
+        assert_eq!((due[0].as_str(), due[9].as_str()), ("room11", "room02"));
     }
 
     /// A look that proves nothing must leave the room for a later one, and a room
@@ -3433,7 +3514,11 @@ JSON
             fake.to_str().unwrap(),
         ]);
         let loc = "app:river/AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA".to_string();
-        let listed = r#"{"status":"eligible","name":"Italiani","text":"River"}"#;
+        let old =
+            r#"{"status":"eligible","name":"Italiani","text":"River","configuration_version":12}"#;
+        let unlisted = r#"{"status":"excluded","reason":"private","configuration_version":13}"#;
+        let listed =
+            r#"{"status":"eligible","name":"Italiani","text":"River","configuration_version":14}"#;
         let indexed = r#"{"status":"already_indexed","subject_id":"s"}"#;
 
         let now = 1_000_000;
@@ -3443,7 +3528,7 @@ JSON
         let mut seen = HashSet::from([loc.clone()]);
         let mut look = |says: &str, rm: &mut RoomMonitorState, quarantine: &Quarantine| {
             fs::write(at("says"), says).unwrap();
-            rm.record_delisted(&loc, now);
+            rm.record_delisted(&loc, None, now - DELISTED_ROOM_RECHECK_SECS);
             let queued = recheck_delisted_rooms(
                 &cli,
                 rm,
@@ -3459,6 +3544,13 @@ JSON
         };
 
         assert_eq!(look("not json", &mut rm, &quarantine), (0, true, 1));
+        // The owner changed the room before it was looked at, so a copy from before
+        // that must not bring it back.
+        assert_eq!(look(unlisted, &mut rm, &quarantine), (0, true, 1));
+        assert_eq!(look(old, &mut rm, &quarantine), (0, true, 1));
+        rm.record_refusal(&loc, "fp", now, 10);
+        assert_eq!(look(listed, &mut rm, &quarantine), (0, false, 1));
+        rm.forget_refusal(&loc);
         let _ = quarantine.hold(&loc, "Room", "someone", now);
         assert_eq!(look(listed, &mut rm, &quarantine), (0, false, 1));
         quarantine.forget(&loc);
@@ -3994,6 +4086,7 @@ JSON
         for outcome in [
             Ok(RoomInspectJson::Excluded {
                 reason: "private".into(),
+                configuration_version: Some(1),
             }),
             Ok(RoomInspectJson::InvalidOwner {
                 reason: "bad".into(),
@@ -5404,6 +5497,7 @@ case "$*" in
       echo "room B: read failed" >&2
       exit 3
     else
+      echo 'AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA: delist "Italiani": private'
       echo "fatal error" >&2
       exit 1
     fi
@@ -5436,6 +5530,8 @@ exit 1
         assert!(r_fatal.is_err());
         record_room_refresh_result(&mut rm, 1_000, r_fatal);
         assert_eq!(rm.last_refresh_at, None);
+        let due = 1_000 + DELISTED_ROOM_RECHECK_SECS;
+        assert_eq!(rm.due_delisted(due).len(), 1, "it may have been published");
 
         fs::write(&mode_file, "partial").unwrap();
         let r_partial = run_room_refresh(&cli).unwrap();
@@ -5484,6 +5580,10 @@ case "$*" in
     echo "refreshed 0"
     exit 0
     ;;
+  *" room-inspect "*)
+    echo '{{"status":"eligible","name":"R","text":"River"}}'
+    exit 0
+    ;;
   *" show --json"*)
     echo '[]'
     exit 0
@@ -5519,6 +5619,8 @@ exit 1
             "--atlasctl",
             fake.to_str().unwrap(),
         ]);
+        let delisted = "app:river/AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA";
+        fs::write(&room_monitor_path, format!("delisted\t{delisted}\t0\t0\n")).unwrap();
         run_standalone_room_monitor(
             &cli,
             &seen_path,
@@ -5537,6 +5639,7 @@ exit 1
         let calls = fs::read_to_string(&calls_log).unwrap();
         assert!(calls.contains("room-refresh"), "{calls}");
         assert!(calls.contains("show --json"), "{calls}");
+        assert!(Pending::load(&pending_path).contains(delisted));
         let reloaded = RoomMonitorState::load(&room_monitor_path, 5_001).unwrap();
         assert_eq!(reloaded.last_refresh_at, Some(5_000));
     }

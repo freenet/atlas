@@ -21185,10 +21185,10 @@ esac
         };
         let lines = |name: &str| fs::read_to_string(at(name)).map_or(0, |s| s.lines().count());
 
-        let unlisted = r#"{"status":"excluded","reason":"room is not listed for discovery"}"#;
+        let unlisted = r#"{"status":"excluded","reason":"room is not listed for discovery","configuration_version":11}"#;
         let listed = r#"{"status":"eligible","name":"Italiani","configuration_version":12,"text":"River public chat room"}"#;
         let delist = format!(
-            "{owner}: delist \"Italiani\": room is not listed for discovery\n\
+            "{owner}: delist \"Italiani\": room is not listed for discovery (configuration 11)\n\
              published 1 record(s) across 24 room(s)\n"
         );
         let quiet = "24 room(s) checked, nothing to publish\n";
@@ -21198,6 +21198,16 @@ esac
         pass(quiet, unlisted);
         assert_eq!(lines("inspected"), 1);
         assert_eq!(lines("added"), 0, "still unlisted");
+        // A copy of the room from before its owner stopped listing it proves nothing,
+        // whether it is read while looking again or while indexing.
+        let old = listed.replace("12", "10");
+        pass(quiet, &old);
+        let mut pending = Pending::load(&at("pending.txt"));
+        assert!(!pending.contains(&canon));
+        fs::write(at("seen.txt"), "").unwrap();
+        assert!(pending.add(&canon, "Room", "someone") && pending.save());
+        pass(quiet, &old);
+        assert_eq!(lines("added"), 0, "an old copy must not relist a room");
         pass(quiet, listed);
         assert_eq!(lines("added"), 1, "listed again, so it must be added again");
         assert!(load_seen(&at("seen.txt")).contains(&canon));

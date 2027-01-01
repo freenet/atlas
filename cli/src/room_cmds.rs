@@ -694,6 +694,11 @@ fn sync_one(
     sync_one_with_submission(dir, state, owner, room_state, true, ch, mint, now)
 }
 
+/// One `room-refresh` output line. `atlas-crawler` reads delistings from these.
+fn owner_line(owner: &VerifyingKey, note: &str) -> String {
+    format!("{}: {note}", owner_b58(owner))
+}
+
 /// Returned by `room_refresh` when the sweep completed and published valid
 /// updates, but some (not all) individual rooms failed to read, or it held back
 /// delistings over [`delist_cap`]. Callers such as `atlas-crawler` can advance
@@ -1084,11 +1089,7 @@ where
         }
         let p = plan(index, o, &decision, None, &MintOptions::default(), now)
             .map_err(|e| anyhow!("{e}"))?;
-        let notes: Vec<String> = p
-            .notes
-            .iter()
-            .map(|n| format!("{}: {n}", owner_b58(o)))
-            .collect();
+        let notes: Vec<String> = p.notes.iter().map(|n| owner_line(o, n)).collect();
         let recs = sign_actions(dir, p)?;
         // An excluded room's only records are its delistings.
         if matches!(decision, Decision::Excluded(..)) && !withdrew && !recs.is_empty() {
@@ -1116,7 +1117,7 @@ where
             let run = FailedReads::after_failure(failed_reads.get(&key).copied(), now);
             let p = plan_unreachable(index, o, &run, now).map_err(|e| anyhow!("{e}"))?;
             for n in &p.notes {
-                println!("{key}: {n}");
+                println!("{}", owner_line(o, n));
             }
             all.extend(sign_actions(dir, p)?);
             failed_reads.insert(key, run);
@@ -1339,6 +1340,13 @@ mod tests {
             Step::Get(id) => assert_eq!(id.to_string(), ROOM_CONTRACT_POINTER_KEY),
             other => panic!("expected a GET, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_refresh_line_starts_with_the_owner_key_the_crawler_reads() {
+        let key = "AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA";
+        let owner = parse_owner(key).unwrap();
+        assert_eq!(owner_line(&owner, "delist x"), format!("{key}: delist x"));
     }
 
     #[test]
