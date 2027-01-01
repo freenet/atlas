@@ -205,8 +205,10 @@ pub fn plan_with_promotion(
                 if stale {
                     notes.push(format!("ignored stale read ({why})"));
                 } else {
+                    let at = cv.map_or(String::new(), |v| format!(" (configuration {v})"));
                     for e in &existing {
-                        notes.push(format!("delist {:?}: {why}", e.title));
+                        // `atlas-crawler` reads delisted rooms from this line.
+                        notes.push(format!("delist {:?}: {why}{at}", e.title));
                         actions.push(Action::Tombstone(tomb(e)?));
                     }
                 }

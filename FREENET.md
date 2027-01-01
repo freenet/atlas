@@ -77,9 +77,10 @@ safe search until the monitor re-verifies and reclassifies it as `feed`). A cura
 `--require-listed` promotes an opt-in room to curator-submitted. Rooms that are
 not yet `listed == true` stay out of `crawler-seen.txt` initially and retry
 across up to 12 quarantine backoff cycles (about 170 days) before retiring to
-`crawler-seen.txt`; once indexed or retired, a later delist-and-relist requires
-`atlas-crawler --forget` or `atlasctl room-add` (or waiting out the
-refusal cooldown, described below, for monitor-delisted rooms). A refresh also delists any room
+`crawler-seen.txt`, after which only `atlas-crawler --forget` or `atlasctl
+room-add` brings them in. An indexed room that is later delisted comes back by
+itself once its owner lists it again, or after the refusal cooldown if the monitor
+delisted it (both described below). A refresh also delists any room
 whose owner-signed configuration this reader cannot parse (fail closed), ignores
 a read older than any listing for that owner (equal is not stale), and on an
 unreadable room changes nothing at first. The entry is marked `unreachable` only
@@ -182,6 +183,14 @@ every 36 hours with a new `ext.ac`, or weekly if its activity cannot be measured
     review rather than auto-tombstoned. Repeated content-dependent classifier
     failures on unchanged content back off and flag the room instead of
     re-billing every pass.
+  - Rooms that this `room-refresh` delists, for example because the owner stopped
+    listing them, are looked at again every 6 hours (at no token cost, at most 10
+    per pass; remembered as `delisted` lines in `crawler-room-monitor.txt`). Once
+    the room is eligible again (so `listed = true`, also for a room a curator
+    submitted), at a configuration no older than the one it was delisted at, it is
+    taken out of `crawler-seen.txt`, queued and safety-rated like a new room. Rooms
+    removed with `atlasctl remove`, or
+    delisted by running `atlasctl room-refresh` by hand, are not.
   - Healthy verified rooms contribute `?room=` and `open#` discovery links in
     per-member round-robin order under a per-room rolling 24h
     `--room-daily-cap` (default 8) that only counts genuinely new candidates and
