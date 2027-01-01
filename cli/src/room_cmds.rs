@@ -1060,6 +1060,7 @@ where
     // Delistings that a change in River's format could have caused, and their rooms.
     let mut doubtful: Vec<SignedRecord> = Vec::new();
     let mut doubtful_rooms: Vec<String> = Vec::new();
+    let mut doubtful_notes: Vec<String> = Vec::new();
     let mut failures = 0usize;
     let mut proved_nothing: Vec<&VerifyingKey> = Vec::new();
     let mut failed_reads = load_failed_reads(dir);
@@ -1082,15 +1083,21 @@ where
         }
         let p = plan(index, o, &decision, None, &MintOptions::default(), now)
             .map_err(|e| anyhow!("{e}"))?;
-        for n in &p.notes {
-            println!("{}: {n}", owner_b58(o));
-        }
+        let notes: Vec<String> = p
+            .notes
+            .iter()
+            .map(|n| format!("{}: {n}", owner_b58(o)))
+            .collect();
         let recs = sign_actions(dir, p)?;
         // An excluded room's only records are its delistings.
         if matches!(decision, Decision::Excluded(..)) && !withdrew && !recs.is_empty() {
             doubtful.extend(recs);
             doubtful_rooms.push(owner_b58(o));
+            doubtful_notes.extend(notes);
         } else {
+            for n in notes {
+                println!("{n}");
+            }
             all.extend(recs);
         }
     }
@@ -1125,7 +1132,11 @@ where
     }
     let cap = delist_cap(owners.len());
     let mut held_back = None;
-    if doubtful.len() > cap && !force_delist {
+    let over_cap = doubtful.len() > cap && !force_delist;
+    for n in doubtful_notes {
+        println!("{}{n}", if over_cap { "held back: " } else { "" });
+    }
+    if over_cap {
         // All of them, not just the excess: if River's format changed, none is real.
         let held = format!(
             "{} delisting(s) held back, more than the {cap} allowed without --force-delist \
@@ -3176,6 +3187,70 @@ mod tests {
         let (sent, res) = sweep(&over, Some(&old), false, false);
         assert!(sent.is_empty());
         assert!(format!("{:#}", res.unwrap_err()).contains("pointer floor advanced"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing extra entries of a room that stays listed is not a delisting, so
+    /// the cap does not apply to it.
+    #[test]
+    fn duplicates_of_a_listed_room_do_not_count_toward_the_delist_cap() {
+        let dir = tmpdir("refresh-duplicates");
+        let (empty, params) = index_with_keys(&dir);
+        let mut state = empty.clone();
+        let sk = SigningKey::from_bytes(&[81u8; 32]);
+        let vk = sk.verifying_key();
+        let read = room_state(&sk, 1, "Public", "Room");
+        for _ in 0..5 {
+            // Planned against an index without the room, so each mints an entry.
+            let (recs, _, _) = sync_one(
+                &dir,
+                &empty,
+                &vk,
+                Some(read.clone()),
+                None,
+                &MintOptions::default(),
+                100,
+            )
+            .unwrap();
+            state
+                .apply_delta(
+                    &IndexDelta {
+                        key_auth: None,
+                        records: recs,
+                        apps: None,
+                    },
+                    &params,
+                )
+                .unwrap();
+        }
+        assert_eq!(state.live_entries().count(), 5);
+        let mut sent = Vec::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(room_refresh_with(
+            &dir,
+            &state,
+            &[vk],
+            None,
+            false,
+            false,
+            200,
+            |_| {
+                let read = read.clone();
+                async move { Ok(Some(read)) }
+            },
+            |recs| {
+                sent = recs;
+                async { Ok(()) }
+            },
+        ))
+        .unwrap();
+        let tombs = sent
+            .iter()
+            .filter(|r| matches!(r.body, RecordBody::Tomb(_)))
+            .count();
+        assert_eq!(tombs, 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
