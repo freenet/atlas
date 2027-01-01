@@ -3075,7 +3075,7 @@ impl DecisionLog {
 /// `--dedup-backfill`, `--rewrite-decision-log --apply`) on the same state
 /// directory.
 struct StateLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl StateLock {
@@ -3093,7 +3093,7 @@ impl StateLock {
             .open(path)
             .with_context(|| format!("opening crawler state lock {}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self { file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("locking {}", path.display()))
@@ -3126,6 +3126,14 @@ impl StateLock {
                 Err(err) => return Err(err),
             }
         }
+    }
+}
+
+impl Drop for StateLock {
+    /// Closing the file is not enough: a child process being started holds a copy
+    /// of the descriptor, and so the lock, until it execs.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -20974,6 +20982,17 @@ mod tests {
             .expect("acquire_with_wait must succeed once daemon releases lock");
         drop(reacquired);
         t.join().unwrap();
+    }
+
+    /// A child process that is still starting shares our open lock file.
+    #[test]
+    fn dropping_the_state_lock_frees_it_while_a_copy_of_the_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("crawler.lock");
+        let held = StateLock::try_acquire(&lock_path).unwrap();
+        let _copy = held.file.try_clone().unwrap();
+        drop(held);
+        assert!(StateLock::try_acquire(&lock_path).is_ok());
     }
 
     #[test]
