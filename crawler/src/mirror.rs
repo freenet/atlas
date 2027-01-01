@@ -213,14 +213,14 @@ pub fn messages_since(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rusqlite::Connection;
 
     /// Build a mirror-shaped database. Mirrors river-mirror's schema; if that
     /// schema changes incompatibly, `open_checked`'s schema_version guard is
     /// what stops this crawler reading it wrongly.
-    fn fixture(
+    pub(crate) fn fixture(
         generation_ok: i64,
         last_ok: &str,
         msgs: &[(i64, &str, &str, i64)],
@@ -252,7 +252,7 @@ mod tests {
         f
     }
 
-    fn now_rfc3339() -> String {
+    pub(crate) fn now_rfc3339() -> String {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
