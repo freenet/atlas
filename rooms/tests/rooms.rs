@@ -699,6 +699,8 @@ fn a_room_that_opts_out_of_listing_is_delisted() {
     let mut c = cfg(2, Pm::Public, public_text("Room"), None);
     c.public_admission = Some(Policy { listed: false });
     let p = plan_for(&idx, &sk, &signed_state(&sk, c), None, 200);
+    // `atlas-crawler` finds delisted rooms by this wording.
+    assert!(p.notes[0].starts_with("delist "), "{:?}", p.notes);
     apply(&mut idx, p);
     assert!(live_rooms(&idx).is_empty());
 }

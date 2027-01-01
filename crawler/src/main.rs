@@ -1657,8 +1657,9 @@ const MAX_PENDING_CURATED: usize = MAX_PENDING_TOTAL / 4;
 const HUB_AUTHOR: &str = "@hub";
 /// Author bucket for locators listed directly in the operator's sources file.
 const CURATED_AUTHOR: &str = "@curated";
-/// Author bucket for refused rooms whose cooldown has ended. One bucket for all,
-/// so `--per-author-max` bounds how much of a run they can take.
+/// Author bucket for refused rooms whose cooldown has ended, and delisted rooms
+/// that their owner lists again. One bucket for all, so `--per-author-max` bounds
+/// how much of a run they can take.
 const REFUSED_ROOM_AUTHOR: &str = "@refused-room";
 
 /// A locator queued for description: `(locator, kind, author)`.
@@ -3904,6 +3905,16 @@ fn run_once(
                 eprintln!("warn: room monitor skipped (could not read live index: {e:#})");
             }
         }
+        captured += recheck_delisted_rooms(
+            cli,
+            rm,
+            &mut pending,
+            &quarantine,
+            &registry,
+            seen_path,
+            &mut seen,
+            now_secs(),
+        );
         // Persist links discovered by the room monitor before Phase 2 starts.
         if !pending.save() {
             anyhow::bail!("pending queue could not be persisted after room monitor pass");
@@ -21062,6 +21073,139 @@ mod tests {
                 "expected conflict for {flag}: {err}"
             );
         }
+    }
+
+    /// A room that `room-refresh` delisted because its owner stopped listing it
+    /// must come back, safety-rated, once the owner lists it again, even though no
+    /// link leads to it any more.
+    #[cfg(unix)]
+    #[test]
+    fn a_room_delisted_by_room_refresh_is_relisted_once_its_owner_lists_it_again() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let owner = "AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA";
+        let canon = format!("app:river/{owner}");
+        // What the crawler left behind when it first indexed the room.
+        fs::write(at("seen.txt"), format!("{canon}\n")).unwrap();
+        fs::write(at("sources.txt"), "").unwrap();
+
+        let fake = at("fake-atlasctl");
+        fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+cd '{dir}'
+case "$*" in
+  *" apps --json"*) echo '{{"apps":{{"river":{{"contract_id":"{RIVER}","link_template":"/?room={{resource}}{{path}}"}}}}}}' ;;
+  *" show --json"*) echo '[{{"subject_id":"s","version":1,"locator":"freenet:{ID}/","kind":"Site","added_at":1}}]' ;;
+  *" room-refresh"*) cat refresh-says ;;
+  *" room-inspect "*) echo x >> inspected; cat inspect-says ;;
+  *" room-add "*) echo "$*" >> added ;;
+  *) exit 1 ;;
+esac
+"#,
+                dir = dir.path().display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let inner = r#"{"title":"Italiani","snippet":"chat","tags":[],"suitable_for_general_audience":true,"volatility":"feed","distributes_complete_works":false,"distinct_rightsholders":0,"claims_own_authorship":false,"release_markers":false,"recognized_commercial_work":false}"#;
+                let body = serde_json::json!({
+                    "choices": [{"message": {"content": inner}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20}
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        struct ResetOpenAi;
+        impl Drop for ResetOpenAi {
+            fn drop(&mut self) {
+                TEST_OPENAI_URL.with(|c| *c.borrow_mut() = None);
+                TEST_OPENAI_KEY.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _reset_openai = ResetOpenAi;
+        TEST_OPENAI_URL
+            .with(|c| *c.borrow_mut() = Some(format!("http://{addr}/v1/chat/completions")));
+        TEST_OPENAI_KEY.with(|c| *c.borrow_mut() = Some("test-openai-key".to_string()));
+
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--sources",
+            at("sources.txt").to_str().unwrap(),
+            "--atlasctl",
+            fake.to_str().unwrap(),
+            "--room-monitor-interval=0",
+        ]);
+        // One pass, a day after the last: every time the crawler stored is moved back.
+        let pass = |refresh_says: &str, inspect_says: &str| {
+            fs::write(at("refresh-says"), refresh_says).unwrap();
+            fs::write(at("inspect-says"), inspect_says).unwrap();
+            if let Ok(state) = fs::read_to_string(at("rm.txt")) {
+                let aged: String = state
+                    .lines()
+                    .map(|l| {
+                        let (head, last) = l.rsplit_once('\t').unwrap();
+                        match last.parse::<u64>() {
+                            Ok(t) => format!("{head}\t{}\n", t - 86_400),
+                            Err(_) => format!("{l}\n"),
+                        }
+                    })
+                    .collect();
+                fs::write(at("rm.txt"), aged).unwrap();
+            }
+            run_once(
+                &cli,
+                &at("seen.txt"),
+                &at("spend.txt"),
+                &at("pending.txt"),
+                &at("quarantine.txt"),
+                &at("decisions.txt"),
+                &at("fingerprints.txt"),
+                &at("duplicates.txt"),
+                &at("rm.txt"),
+                &mut CrawlState::default(),
+            )
+            .unwrap();
+        };
+        let lines = |name: &str| fs::read_to_string(at(name)).map_or(0, |s| s.lines().count());
+
+        let unlisted = r#"{"status":"excluded","reason":"room is not listed for discovery"}"#;
+        let listed = r#"{"status":"eligible","name":"Italiani","configuration_version":12,"text":"River public chat room"}"#;
+        let delist = format!(
+            "{owner}: delist \"Italiani\": room is not listed for discovery\n\
+             published 1 record(s) across 24 room(s)\n"
+        );
+        let quiet = "24 room(s) checked, nothing to publish\n";
+
+        pass(&delist, unlisted);
+        assert_eq!(lines("inspected"), 0, "too soon to look again");
+        pass(quiet, unlisted);
+        assert_eq!(lines("inspected"), 1);
+        assert_eq!(lines("added"), 0, "still unlisted");
+        pass(quiet, listed);
+        assert_eq!(lines("added"), 1, "listed again, so it must be added again");
+        assert!(load_seen(&at("seen.txt")).contains(&canon));
+
+        // Indexed again, so there is nothing left to look for.
+        let inspected = lines("inspected");
+        pass(quiet, listed);
+        assert_eq!((lines("inspected"), lines("added")), (inspected, 1));
     }
 
     #[cfg(unix)]

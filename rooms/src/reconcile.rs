@@ -206,6 +206,7 @@ pub fn plan_with_promotion(
                     notes.push(format!("ignored stale read ({why})"));
                 } else {
                     for e in &existing {
+                        // `atlas-crawler` finds delisted rooms by this wording.
                         notes.push(format!("delist {:?}: {why}", e.title));
                         actions.push(Action::Tombstone(tomb(e)?));
                     }

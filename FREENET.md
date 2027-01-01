@@ -182,6 +182,12 @@ every 36 hours with a new `ext.ac`, or weekly if its activity cannot be measured
     review rather than auto-tombstoned. Repeated content-dependent classifier
     failures on unchanged content back off and flag the room instead of
     re-billing every pass.
+  - Rooms that this `room-refresh` delists, for example because the owner stopped
+    listing them, are looked at again every 6 hours (at no token cost, at most 10
+    per pass; remembered as `delisted` lines in `crawler-room-monitor.txt`). Once
+    the room is eligible again it is taken out of `crawler-seen.txt`, queued and
+    safety-rated like a new room. Rooms removed with `atlasctl remove`, or
+    delisted by running `atlasctl room-refresh` by hand, are not.
   - Healthy verified rooms contribute `?room=` and `open#` discovery links in
     per-member round-robin order under a per-room rolling 24h
     `--room-daily-cap` (default 8) that only counts genuinely new candidates and

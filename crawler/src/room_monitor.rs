@@ -47,6 +47,14 @@ const LAPSED_ROOM_REFUSAL_TTL_SECS: u64 = 30 * 86_400;
 /// defaults to 0 (inspect every room immediately).
 pub(crate) const DEFAULT_ROOM_MONITOR_INTERVAL_SECS: u64 = 3_600;
 
+/// How often a room that `room-refresh` delisted is looked at again (6 hours), in
+/// case its owner lists it again. A look spends no LLM tokens.
+const DELISTED_ROOM_RECHECK_SECS: u64 = 6 * 3_600;
+
+/// Most delisted rooms looked at in one pass, longest overdue first, because a
+/// room that cannot be read holds the pass up until the read times out.
+const MAX_DELISTED_ROOM_RECHECKS: usize = 10;
+
 /// How long partial chunk-verification progress is retained before expiring (7 days).
 const ROOM_PROGRESS_TTL_SECS: u64 = 7 * 86_400;
 
@@ -285,6 +293,8 @@ impl RoomRefusal {
 ///   refusal/delisting cooldown preventing re-discovery and re-indexing of a
 ///   refused or NSFW-delisted room, and the snapshot that was refused, which
 ///   stays refused for `UNCHANGED_ROOM_REFUSAL_SECS`
+/// - `delisted\t<locator>\t<next_check>`: room that `room-refresh` delisted, for
+///   example because its owner stopped listing it, and when to look at it again
 /// - `cap\t<owner>\t<ts1,ts2,...>`: rolling 24h timestamps of genuinely new
 ///   discovery candidates accepted from each healthy indexed source room
 #[derive(Default)]
@@ -298,6 +308,7 @@ pub(crate) struct RoomMonitorState {
     flagged_not_general: HashMap<String, u64>,
     failures: HashMap<String, RoomContentFailure>,
     refusals: HashMap<String, RoomRefusal>,
+    delisted: HashMap<String, u64>,
     daily_caps: HashMap<String, Vec<u64>>,
     staged_caps: HashMap<String, Vec<u64>>,
     dirty: bool,
@@ -315,6 +326,7 @@ impl RoomMonitorState {
             flagged_not_general: HashMap::new(),
             failures: HashMap::new(),
             refusals: HashMap::new(),
+            delisted: HashMap::new(),
             daily_caps: HashMap::new(),
             staged_caps: HashMap::new(),
             dirty: false,
@@ -481,6 +493,18 @@ impl RoomMonitorState {
                         st.dirty = true;
                     }
                 }
+                ["delisted", loc, next_s] => {
+                    if let Ok(next) = next_s.parse::<u64>() {
+                        st.delisted.insert((*loc).to_string(), next);
+                    } else {
+                        eprintln!(
+                            "warn: {}:{} malformed delisted line",
+                            path.display(),
+                            idx + 1
+                        );
+                        st.dirty = true;
+                    }
+                }
                 ["cap", owner, ts_list] => {
                     let mut kept: Vec<u64> = Vec::new();
                     let mut bad_ts = false;
@@ -557,6 +581,9 @@ impl RoomMonitorState {
                 Some((fp, at)) => format!("refusal\t{loc}\t{until}\t{fp}\t{at}\n"),
                 None => format!("refusal\t{loc}\t{until}\n"),
             });
+        }
+        for (loc, next) in &self.delisted {
+            lines.push(format!("delisted\t{loc}\t{next}\n"));
         }
         for (owner, ts) in &self.daily_caps {
             if ts.is_empty() {
@@ -706,6 +733,7 @@ impl RoomMonitorState {
         self.progress.remove(locator);
         self.flagged.remove(locator);
         self.flagged_not_general.remove(locator);
+        self.delisted.remove(locator);
         self.dirty = true;
     }
 
@@ -805,7 +833,35 @@ impl RoomMonitorState {
             },
         );
         self.progress.remove(locator);
+        // The refusal brings the room back by itself when it lapses.
+        self.delisted.remove(locator);
         self.dirty = true;
+    }
+
+    /// Look at a room that `room-refresh` delisted again at `next_check`. This
+    /// lasts until the room is indexed or refused, or cannot be indexed at all.
+    fn record_delisted(&mut self, locator: &str, next_check: u64) {
+        self.delisted.insert(locator.to_string(), next_check);
+        self.dirty = true;
+    }
+
+    fn forget_delisted(&mut self, locator: &str) {
+        if self.delisted.remove(locator).is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// The delisted rooms to look at now, longest overdue first.
+    fn due_delisted(&self, now: u64) -> Vec<String> {
+        let mut due: Vec<(u64, &String)> = self
+            .delisted
+            .iter()
+            .filter(|(_, next)| **next <= now)
+            .map(|(loc, next)| (*next, loc))
+            .collect();
+        due.sort();
+        due.truncate(MAX_DELISTED_ROOM_RECHECKS);
+        due.into_iter().map(|(_, loc)| loc.clone()).collect()
     }
 
     pub(crate) fn is_refused(&self, locator: &str, now: u64) -> bool {
@@ -1333,6 +1389,39 @@ pub(crate) struct RoomRefreshOutcome {
     pub(crate) stderr: String,
 }
 
+/// A failed `atlasctl room-refresh`, with what it printed first: it names the
+/// delistings before it publishes them, and a publish that reports an error (a
+/// timeout, say) may still have gone through.
+#[derive(Debug)]
+struct RoomRefreshFailed {
+    stdout: String,
+    detail: String,
+}
+
+impl std::fmt::Display for RoomRefreshFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "atlasctl room-refresh failed: {}", self.detail)
+    }
+}
+
+impl std::error::Error for RoomRefreshFailed {}
+
+/// The locators of the rooms that `room-refresh` says it delisted, from its
+/// `<owner key>: delist "<title>": <reason>` lines. A line for a delisting it held
+/// back starts with `held back: ` instead of the key, so it does not match.
+fn rooms_delisted_by_refresh(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .filter(|(owner, note)| {
+            note.starts_with("delist ")
+                && (32..=44).contains(&owner.len())
+                && owner.chars().all(is_base58)
+        })
+        .map(|(owner, _)| format!("app:river/{owner}"))
+        .collect()
+}
+
 /// Run `atlasctl room-refresh` so indexed rooms that went private, disabled
 /// `listed` / `public_admission`, went unreachable (>24h), or renamed are
 /// updated or delisted on schedule.
@@ -1372,7 +1461,8 @@ pub(crate) fn run_room_refresh(cli: &Cli) -> Result<RoomRefreshOutcome> {
     } else {
         stderr.trim()
     };
-    bail!("atlasctl room-refresh failed: {}", redact_secrets(detail));
+    let detail = redact_secrets(detail);
+    Err(RoomRefreshFailed { stdout, detail }.into())
 }
 
 pub(crate) fn record_room_refresh_result(
@@ -1380,6 +1470,15 @@ pub(crate) fn record_room_refresh_result(
     now: u64,
     res: Result<RoomRefreshOutcome>,
 ) {
+    let stdout = match &res {
+        Ok(outcome) => outcome.stdout.as_str(),
+        Err(e) => e
+            .downcast_ref::<RoomRefreshFailed>()
+            .map_or("", |f| f.stdout.as_str()),
+    };
+    for loc in rooms_delisted_by_refresh(stdout) {
+        room_monitor.record_delisted(&loc, now.saturating_add(DELISTED_ROOM_RECHECK_SECS));
+    }
     match res {
         Ok(outcome) => {
             room_monitor.record_refresh(now);
@@ -1402,9 +1501,65 @@ pub(crate) fn record_room_refresh_result(
             }
         }
         Err(e) => {
+            room_monitor.save();
             eprintln!("warn: room-refresh failed (continuing with monitor pass): {e:#}");
         }
     }
+}
+
+/// Queue each room that `room-refresh` delisted and whose owner lists it again.
+///
+/// The link that first led to the room may be gone, and its line in
+/// `crawler-seen.txt` would stop the crawler following it anyway, so nothing else
+/// brings the room back. Queued, it is safety-rated like any new room. Returns how
+/// many were queued.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recheck_delisted_rooms(
+    cli: &Cli,
+    monitor: &mut RoomMonitorState,
+    pending: &mut Pending,
+    quarantine: &Quarantine,
+    registry: &AppRegistryView,
+    seen_path: &Path,
+    seen: &mut HashSet<String>,
+    now: u64,
+) -> usize {
+    let mut queued = 0usize;
+    for loc in monitor.due_delisted(now) {
+        let owner = loc.strip_prefix("app:river/").unwrap_or(&loc);
+        // Kept until the room is indexed or refused, so that a failure on the way
+        // there only means another look later.
+        monitor.record_delisted(&loc, now.saturating_add(DELISTED_ROOM_RECHECK_SECS));
+        match inspect_room_via_atlasctl_with_options(cli, owner, false) {
+            Ok(RoomInspectJson::Eligible { .. }) => {
+                if let Err(err) = remove_from_seen(seen_path, seen, &loc, registry) {
+                    eprintln!(
+                        "warn: could not remove {loc} from {}: {err:#}",
+                        seen_path.display()
+                    );
+                }
+                // In quarantine it already has a retry coming.
+                if quarantine.held().any(|held| held == loc) {
+                    continue;
+                }
+                if let Some((loc, kind)) = normalize_href(&loc) {
+                    if pending.add(&loc, kind, REFUSED_ROOM_AUTHOR) {
+                        eprintln!("queued delisted room {loc}: its owner lists it again");
+                        queued += 1;
+                    }
+                }
+            }
+            Ok(RoomInspectJson::Excluded { .. }) => {}
+            Ok(
+                RoomInspectJson::AlreadyIndexed { .. }
+                | RoomInspectJson::InvalidOwner { .. }
+                | RoomInspectJson::Collision { .. },
+            ) => monitor.forget_delisted(&loc),
+            Err(err) => eprintln!("warn: could not look at delisted room {loc} again: {err:#}"),
+        }
+    }
+    monitor.save();
+    queued
 }
 
 /// Re-stamp general-audience classification on an opt-in indexed room whose
@@ -2217,6 +2372,16 @@ pub(crate) fn run_standalone_room_monitor(
         &mut room_monitor,
         budget,
         prices,
+    );
+    recheck_delisted_rooms(
+        cli,
+        &mut room_monitor,
+        &mut pending,
+        &quarantine,
+        &registry,
+        seen_path,
+        &mut seen,
+        now,
     );
     if !pending.save() {
         bail!("pending queue could not be persisted after room monitor pass");
@@ -3204,6 +3369,101 @@ JSON
         let (v, calls) = index_snapshot(dir.path(), lapsed, owner, "bad room", true);
         assert!(matches!(v, Verdict::Indexed), "the refusal must lapse");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn delisted_rooms_are_read_from_what_room_refresh_prints() {
+        let (a, b) = (
+            "AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA",
+            "HHkqjb6Lz5LTb9qDK9khn76uQewBLXfVKpB41RQjrPx7",
+        );
+        let stdout = format!(
+            "{a}: delist \"Italiani\": room is not listed for discovery\n\
+             {b}: \"delist me: delist x\" is up to date\n\
+             {b}: tombstone duplicate subject 2Nq\n\
+             held back: {b}: delist \"B\": room configuration cannot be read\n\
+             published 1 record(s) across 24 room(s)\n"
+        );
+        assert_eq!(
+            rooms_delisted_by_refresh(&stdout),
+            [format!("app:river/{a}")]
+        );
+
+        // The publish can go through although `room-refresh` reports an error, so
+        // those rooms are watched too. That must not count as a refresh.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rm.txt");
+        let mut rm = RoomMonitorState::load(&path, 1_000).unwrap();
+        let detail = "timed out".to_string();
+        record_room_refresh_result(
+            &mut rm,
+            1_000,
+            Err(RoomRefreshFailed { stdout, detail }.into()),
+        );
+        let mut rm = RoomMonitorState::load(&path, 1_000).unwrap();
+        assert_eq!(rm.last_refresh_at, None);
+        let due = 1_000 + DELISTED_ROOM_RECHECK_SECS;
+        assert!(rm.due_delisted(due - 1).is_empty());
+        assert_eq!(rm.due_delisted(due), [format!("app:river/{a}")]);
+
+        // A refusal brings the room back by itself, so it takes over.
+        rm.record_refusal(&format!("app:river/{a}"), "fp", due, 10);
+        assert!(rm.due_delisted(due).is_empty());
+    }
+
+    /// A look that proves nothing must leave the room for a later one, and a room
+    /// that is listed already must be dropped.
+    #[cfg(unix)]
+    #[test]
+    fn a_delisted_room_is_looked_at_again_until_it_is_indexed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let fake = at("fake-atlasctl");
+        fs::write(
+            &fake,
+            format!("#!/bin/sh\ncat '{}'\n", at("says").display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = Cli::parse_from([
+            "atlas-crawler",
+            "--room-monitor",
+            "--atlasctl",
+            fake.to_str().unwrap(),
+        ]);
+        let loc = "app:river/AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA".to_string();
+        let listed = r#"{"status":"eligible","name":"Italiani","text":"River"}"#;
+        let indexed = r#"{"status":"already_indexed","subject_id":"s"}"#;
+
+        let now = 1_000_000;
+        let mut rm = RoomMonitorState::load(&at("rm.txt"), now).unwrap();
+        let mut pending = Pending::load(&at("pending.txt"));
+        let (mut quarantine, _, _) = Quarantine::load(&at("q.txt"), now, &HashSet::new());
+        let mut seen = HashSet::from([loc.clone()]);
+        let mut look = |says: &str, rm: &mut RoomMonitorState, quarantine: &Quarantine| {
+            fs::write(at("says"), says).unwrap();
+            rm.record_delisted(&loc, now);
+            let queued = recheck_delisted_rooms(
+                &cli,
+                rm,
+                &mut pending,
+                quarantine,
+                &test_registry(),
+                &at("seen.txt"),
+                &mut seen,
+                now,
+            );
+            let next = now + DELISTED_ROOM_RECHECK_SECS;
+            (queued, seen.contains(&loc), rm.due_delisted(next).len())
+        };
+
+        assert_eq!(look("not json", &mut rm, &quarantine), (0, true, 1));
+        let _ = quarantine.hold(&loc, "Room", "someone", now);
+        assert_eq!(look(listed, &mut rm, &quarantine), (0, false, 1));
+        quarantine.forget(&loc);
+        assert_eq!(look(listed, &mut rm, &quarantine), (1, false, 1));
+        assert_eq!(look(indexed, &mut rm, &quarantine), (0, false, 0));
     }
 
     #[test]
