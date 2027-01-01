@@ -403,9 +403,11 @@ enum Cmd {
         state_file: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
-        /// Allow one sweep to delist more than a fifth of the rooms (minimum 3).
-        /// Without it such a sweep publishes nothing, so a River format change
-        /// this reader cannot parse cannot wipe the room index in one run.
+        /// Allow one sweep to delist more than a fifth of the rooms (minimum 3)
+        /// whose owners did not clearly ask for it by going private or setting
+        /// `listed = false`. Without it such a sweep holds those delistings back
+        /// and publishes the rest, so a River format change this reader cannot
+        /// parse cannot wipe the room index in one run.
         #[arg(long)]
         force_delist: bool,
     },
@@ -516,7 +518,7 @@ struct WebContainerMetadata {
 
 /// Exit code returned by `atlasctl room-refresh` when the sweep completed
 /// (pointer resolved, index verified, updates published) but one or more
-/// individual room reads failed.
+/// individual room reads failed, or delistings over the cap were held back.
 const EXIT_PARTIAL_ROOM_REFRESH: i32 = 3;
 
 #[tokio::main]

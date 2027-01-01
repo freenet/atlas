@@ -102,11 +102,16 @@ room never marks it. An unchanged room is re-stamped `live` weekly.
   floor updates, enforces monotonic floor progression (refusing to overwrite a
   newer or withdrawn floor), and persists a signed `Withdrawn` floor before
   returning the unavailable error.
-- **A sweep delists at most a fifth of the rooms, with a floor of 3,** unless
-  `--force-delist` is passed, because a River configuration change this reader
-  cannot parse delists every room it touches (fail closed). The floor means an
-  index of 3 rooms or fewer is not protected by the cap. `--dry-run` reports
-  the would-delist count before the cap applies.
+- **A sweep delists at most a fifth of the rooms, with a floor of 3, unless
+  their owners clearly asked for it** or `--force-delist` is passed, because a
+  River configuration change this reader cannot parse delists every room it
+  touches (fail closed). A room whose owner-signed configuration says `Private`
+  or `listed = false` is always delisted and does not count toward the cap; an
+  unreadable configuration, an unusable name or a policy that is missing does.
+  Over the cap, all the delistings that count are held back, everything else is
+  published, and the sweep names the held-back rooms and exits with code 3. The
+  floor means an index of 3 rooms or fewer is not protected by the cap.
+  `--dry-run` reports what would be held back.
 - **Opt-out depends on the field name.** The reader looks for `public_admission`
   by name. For curator-submitted rooms (`room-add` without `--require-listed`),
   an absent policy (`listed == None`) remains eligible, whereas `listed == false`

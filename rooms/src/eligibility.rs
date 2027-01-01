@@ -150,6 +150,17 @@ pub fn evaluate(owner: &VerifyingKey, state: &[u8], submitted: bool) -> Decision
     decide(owner, &cfg, submitted)
 }
 
+/// True when the owner's signed configuration says outright that the room should
+/// not be listed: it is `Private`, or its policy has `listed == false`.
+///
+/// Every other exclusion that delists rests on something being missing or not
+/// understood, which a change in River's configuration format would produce in
+/// every room at once.
+pub fn owner_withdrew(owner: &VerifyingKey, state: &[u8]) -> bool {
+    RoomConfig::from_state(state, owner)
+        .is_ok_and(|cfg| cfg.privacy == Privacy::Private || cfg.opted_out)
+}
+
 pub(crate) fn decide(owner: &VerifyingKey, cfg: &RoomConfig, submitted: bool) -> Decision {
     let cv = Some(cfg.configuration_version);
     if cfg.privacy != Privacy::Public {

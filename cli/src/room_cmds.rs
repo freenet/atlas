@@ -9,8 +9,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use atlas_common::{IndexState, RecordBody, SignedRecord};
 use atlas_rooms::contract::room_instance_id;
 use atlas_rooms::eligibility::{
-    evaluate, inspect_for_crawler_with_submission, owner_b58, owner_of_locator, parse_owner,
-    room_locator, Decision, Exclusion,
+    evaluate, inspect_for_crawler_with_submission, owner_b58, owner_of_locator, owner_withdrew,
+    parse_owner, room_locator, Decision, Exclusion,
 };
 use atlas_rooms::entry::{
     looks_like_outage, requires_listed_opt_in, stored_config_version, FailedReads,
@@ -694,21 +694,31 @@ fn sync_one(
 }
 
 /// Returned by `room_refresh` when the sweep completed and published valid
-/// updates, but some (not all) individual rooms failed to read. Callers such
-/// as `atlas-crawler` can advance the refresh interval timer rather than
-/// retrying the whole sweep on every daemon tick.
+/// updates, but some (not all) individual rooms failed to read, or it held back
+/// delistings over [`delist_cap`]. Callers such as `atlas-crawler` can advance
+/// the refresh interval timer rather than retrying the whole sweep on every
+/// daemon tick.
 #[derive(Debug)]
 pub struct PartialRoomRefreshError {
     pub failures: usize,
+    /// What was held back and why, if anything was.
+    pub held_back: Option<String>,
 }
 
 impl std::fmt::Display for PartialRoomRefreshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} room read(s) failed (a failed read never delists, and an entry is marked unreachable only after a day of failed reads while most other rooms could be read)",
-            self.failures
-        )
+        if self.failures > 0 {
+            write!(
+                f,
+                "{} room read(s) failed (a failed read never delists, and an entry is marked unreachable only after a day of failed reads while most other rooms could be read)",
+                self.failures
+            )?;
+        }
+        if let Some(held) = &self.held_back {
+            let sep = if self.failures > 0 { "; " } else { "" };
+            write!(f, "{sep}{held}")?;
+        }
+        Ok(())
     }
 }
 
@@ -731,18 +741,12 @@ fn describe_read(d: &Decision) -> String {
     }
 }
 
-/// Most rooms one sweep may delist without `--force-delist`: a fifth of the
-/// swept rooms, and never fewer than 3. A River configuration reshape that this
-/// reader cannot parse would otherwise tombstone every listed room in one run.
+/// Most entries one sweep may delist without `--force-delist` for a reason other
+/// than the owner's clear word ([`owner_withdrew`]): a fifth of the swept rooms,
+/// and never fewer than 3. A River configuration reshape that this reader cannot
+/// parse would otherwise tombstone every listed room in one run.
 fn delist_cap(rooms: usize) -> usize {
     (rooms / 5).max(3)
-}
-
-fn count_tombstones(records: &[SignedRecord]) -> usize {
-    records
-        .iter()
-        .filter(|r| matches!(r.body, RecordBody::Tomb(_)))
-        .count()
 }
 
 /// Flags that only shape a NEW entry. On a room that is already listed they would
@@ -1053,6 +1057,10 @@ where
         return Ok(());
     }
     let mut all: Vec<SignedRecord> = Vec::new();
+    // Delistings that a change in River's format could have caused, and their rooms.
+    let mut doubtful: Vec<SignedRecord> = Vec::new();
+    let mut doubtful_rooms: Vec<String> = Vec::new();
+    let mut doubtful_notes: Vec<String> = Vec::new();
     let mut failures = 0usize;
     let mut proved_nothing: Vec<&VerifyingKey> = Vec::new();
     let mut failed_reads = load_failed_reads(dir);
@@ -1066,6 +1074,7 @@ where
             }
         };
         let submitted = entry_is_curator_submitted(index, o);
+        let withdrew = room.as_deref().is_some_and(|s| owner_withdrew(o, s));
         let decision = decision_for_submission(o, room, submitted);
         if matches!(decision, Decision::Excluded(Exclusion::Unverifiable(_), _)) {
             proved_nothing.push(o);
@@ -1074,10 +1083,23 @@ where
         }
         let p = plan(index, o, &decision, None, &MintOptions::default(), now)
             .map_err(|e| anyhow!("{e}"))?;
-        for n in &p.notes {
-            println!("{}: {n}", owner_b58(o));
+        let notes: Vec<String> = p
+            .notes
+            .iter()
+            .map(|n| format!("{}: {n}", owner_b58(o)))
+            .collect();
+        let recs = sign_actions(dir, p)?;
+        // An excluded room's only records are its delistings.
+        if matches!(decision, Decision::Excluded(..)) && !withdrew && !recs.is_empty() {
+            doubtful.extend(recs);
+            doubtful_rooms.push(owner_b58(o));
+            doubtful_notes.extend(notes);
+        } else {
+            for n in notes {
+                println!("{n}");
+            }
+            all.extend(recs);
         }
-        all.extend(sign_actions(dir, p)?);
     }
     // Only now is it known whether the failures are the rooms' or our own.
     if looks_like_outage(proved_nothing.len(), owners.len()) {
@@ -1108,25 +1130,29 @@ where
         failed_reads.retain(|k, _| listed.contains(k));
         save_failed_reads(dir, &failed_reads);
     }
-    let tombs = count_tombstones(&all);
-    if tombs > delist_cap(owners.len()) && !force_delist {
+    let cap = delist_cap(owners.len());
+    let mut held_back = None;
+    let over_cap = doubtful.len() > cap && !force_delist;
+    for n in doubtful_notes {
+        println!("{}{n}", if over_cap { "held back: " } else { "" });
+    }
+    if over_cap {
+        // All of them, not just the excess: if River's format changed, none is real.
+        let held = format!(
+            "{} delisting(s) held back, more than the {cap} allowed without --force-delist \
+             when the owner did not clearly ask for them. A change in River's configuration \
+             format that this reader cannot parse looks exactly like this; check a room's \
+             state, then re-run with --force-delist if the delistings are real. Rooms: {}",
+            doubtful.len(),
+            doubtful_rooms.join(", ")
+        );
         if dry_run {
-            println!(
-                "dry run: this sweep would delist {tombs} of {} room(s), more than the {} a real \
-                 run allows without --force-delist (see the notes above for which)",
-                owners.len(),
-                delist_cap(owners.len())
-            );
+            println!("dry run: a real run would report: {held}");
         } else {
-            bail!(
-                "this sweep would delist {tombs} of {} room(s), more than the {} allowed without \
-             --force-delist. Nothing was published. A change in River's configuration format \
-             that this reader cannot parse looks exactly like this; check a room's state, \
-             then re-run with --force-delist if the delistings are real.",
-                owners.len(),
-                delist_cap(owners.len())
-            );
+            held_back = Some(held);
         }
+    } else {
+        all.extend(doubtful);
     }
     if all.is_empty() {
         println!("{} room(s) checked, nothing to publish", owners.len());
@@ -1149,8 +1175,12 @@ where
     if failures == owners.len() {
         bail!("all {} room read(s) failed; aborting sweep", failures);
     }
-    if failures > 0 {
-        return Err(PartialRoomRefreshError { failures }.into());
+    if failures > 0 || held_back.is_some() {
+        return Err(PartialRoomRefreshError {
+            failures,
+            held_back,
+        }
+        .into());
     }
     Ok(())
 }
@@ -3010,6 +3040,217 @@ mod tests {
         std::fs::write(dir.join(FAILED_READS_FILE), "{").unwrap();
         assert_eq!(sweep(229, &[1], false), 0);
         assert_eq!(runs()[&owner_b58(&vks[1])].reads, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Too many delistings the reader cannot vouch for hold back only themselves:
+    /// renames and delistings the owners clearly asked for are still published.
+    #[test]
+    fn a_sweep_over_the_delist_cap_holds_back_only_the_doubtful_delistings() {
+        let dir = tmpdir("refresh-over-cap");
+        let (mut state, params) = index_with_keys(&dir);
+        let keys: Vec<SigningKey> = (71u8..80)
+            .map(|b| SigningKey::from_bytes(&[b; 32]))
+            .collect();
+        let vks: Vec<VerifyingKey> = keys.iter().map(|k| k.verifying_key()).collect();
+        for (sk, vk) in keys.iter().zip(&vks) {
+            let (recs, _, _) = sync_one(
+                &dir,
+                &state,
+                vk,
+                Some(room_state(sk, 1, "Public", "Room")),
+                None,
+                &MintOptions::default(),
+                100,
+            )
+            .unwrap();
+            state
+                .apply_delta(
+                    &IndexDelta {
+                        key_auth: None,
+                        records: recs,
+                        apps: None,
+                    },
+                    &params,
+                )
+                .unwrap();
+        }
+        let subject = |i: usize| {
+            let hit = find_room(&state, &owner_b58(&vks[i]), &RoomFilter::default());
+            hit.unwrap().subject_id
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // One sweep of the rooms, where `modes[i]` is what room `i` now reads as.
+        // Returns the batches sent, and the sweep's result.
+        let sweep =
+            |modes: &[&'static str], floor: Option<&PointerFloor>, dry: bool, force: bool| {
+                let mut sent: Vec<Vec<SignedRecord>> = Vec::new();
+                let res = rt.block_on(room_refresh_with(
+                    &dir,
+                    &state,
+                    &vks[..modes.len()],
+                    floor,
+                    dry,
+                    force,
+                    200,
+                    |o| {
+                        let i = vks.iter().position(|v| *v == o).unwrap();
+                        let read = match modes[i] {
+                            "Same" => Ok(Some(room_state(&keys[i], 1, "Public", "Room"))),
+                            "Renamed" => Ok(Some(room_state(&keys[i], 2, "Public", "New name"))),
+                            "Down" => Err(anyhow!("timeout")),
+                            mode => Ok(Some(room_state(&keys[i], 2, mode, "Room"))),
+                        };
+                        async move { read }
+                    },
+                    |recs| {
+                        sent.push(recs);
+                        async { Ok(()) }
+                    },
+                ));
+                (sent, res)
+            };
+        let tombs = |recs: &[SignedRecord]| -> BTreeSet<String> {
+            recs.iter()
+                .filter_map(|r| match &r.body {
+                    RecordBody::Tomb(t) => Some(t.subject_id.as_str().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let subjects = |r: std::ops::Range<usize>| -> BTreeSet<String> { r.map(subject).collect() };
+
+        // "Hidden" is a privacy mode this reader does not know: owner-signed, but
+        // not understood. Four of those are over the cap of 3 for nine rooms.
+        let over = [
+            "Hidden", "Hidden", "Hidden", "Hidden", "Private", "Private", "Private", "Private",
+            "Renamed",
+        ];
+        let (sent, res) = sweep(&over, None, false, false);
+        let err = res.unwrap_err();
+        assert_eq!(sent.len(), 1, "the other updates must be sent: {err:#}");
+        assert_eq!(tombs(&sent[0]), subjects(4..8));
+        let live: Vec<&str> = sent[0]
+            .iter()
+            .filter_map(|r| match &r.body {
+                RecordBody::Live(e) => Some(e.title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(live, ["New name"]);
+        // The caller still hears about it, by room, as a sweep that completed.
+        assert!(err.downcast_ref::<PartialRoomRefreshError>().is_some());
+        let msg = format!("{err:#}");
+        for (i, vk) in vks.iter().enumerate() {
+            assert_eq!(msg.contains(&owner_b58(vk)), i < 4, "room {i}: {msg}");
+        }
+        assert!(msg.contains("--force-delist"), "{msg}");
+        assert!(!msg.contains("read(s) failed"), "{msg}");
+
+        // With --force-delist everything goes.
+        let (sent, res) = sweep(&over, None, false, true);
+        res.unwrap();
+        assert_eq!(tombs(&sent[0]), subjects(0..8));
+        assert_eq!(sent[0].len(), 9);
+
+        // At the cap nothing is held back, whatever the owners' own delistings add.
+        let mut at = over;
+        at[3] = "Same";
+        let (sent, res) = sweep(&at, None, false, false);
+        res.unwrap();
+        assert_eq!(tombs(&sent[0]).len(), 7);
+
+        // Nothing else to publish: nothing is sent, and it is still an error.
+        let (sent, res) = sweep(&over[..4], None, false, false);
+        assert!(sent.is_empty());
+        assert!(res.unwrap_err().is::<PartialRoomRefreshError>());
+
+        // A failed read in the same sweep is reported as well, not instead.
+        let mut down = over;
+        down[8] = "Down";
+        let (sent, res) = sweep(&down, None, false, false);
+        assert_eq!(tombs(&sent[0]), subjects(4..8));
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(msg.contains("1 room read(s) failed"), "{msg}");
+        assert!(msg.contains("--force-delist"), "{msg}");
+
+        // A dry run sends nothing and is not an error.
+        let (sent, res) = sweep(&over, None, true, false);
+        res.unwrap();
+        assert!(sent.is_empty());
+
+        // The records that are not held back still need a current pointer floor.
+        let old = PointerFloor::at(1, [1u8; 32]).unwrap();
+        save_floor(&dir, &PointerFloor::at(2, [2u8; 32]).unwrap()).unwrap();
+        let (sent, res) = sweep(&over, Some(&old), false, false);
+        assert!(sent.is_empty());
+        assert!(format!("{:#}", res.unwrap_err()).contains("pointer floor advanced"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing extra entries of a room that stays listed is not a delisting, so
+    /// the cap does not apply to it.
+    #[test]
+    fn duplicates_of_a_listed_room_do_not_count_toward_the_delist_cap() {
+        let dir = tmpdir("refresh-duplicates");
+        let (empty, params) = index_with_keys(&dir);
+        let mut state = empty.clone();
+        let sk = SigningKey::from_bytes(&[81u8; 32]);
+        let vk = sk.verifying_key();
+        let read = room_state(&sk, 1, "Public", "Room");
+        for _ in 0..5 {
+            // Planned against an index without the room, so each mints an entry.
+            let (recs, _, _) = sync_one(
+                &dir,
+                &empty,
+                &vk,
+                Some(read.clone()),
+                None,
+                &MintOptions::default(),
+                100,
+            )
+            .unwrap();
+            state
+                .apply_delta(
+                    &IndexDelta {
+                        key_auth: None,
+                        records: recs,
+                        apps: None,
+                    },
+                    &params,
+                )
+                .unwrap();
+        }
+        assert_eq!(state.live_entries().count(), 5);
+        let mut sent = Vec::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(room_refresh_with(
+            &dir,
+            &state,
+            &[vk],
+            None,
+            false,
+            false,
+            200,
+            |_| {
+                let read = read.clone();
+                async move { Ok(Some(read)) }
+            },
+            |recs| {
+                sent = recs;
+                async { Ok(()) }
+            },
+        ))
+        .unwrap();
+        let tombs = sent
+            .iter()
+            .filter(|r| matches!(r.body, RecordBody::Tomb(_)))
+            .count();
+        assert_eq!(tombs, 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

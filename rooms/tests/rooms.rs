@@ -7,8 +7,8 @@ use atlas_common::{
     Kind, Locator, RecordBody, SignedRecord, Tombstone, Verification, VerifyStatus, Volatility,
 };
 use atlas_rooms::eligibility::{
-    evaluate, inspect_for_crawler_with_submission, owner_b58, owner_of_locator, parse_owner,
-    room_locator, Decision, Exclusion,
+    evaluate, inspect_for_crawler_with_submission, owner_b58, owner_of_locator, owner_withdrew,
+    parse_owner, room_locator, Decision, Exclusion,
 };
 use atlas_rooms::entry::{
     next_entry, snippet_source, stored_config_version, Characterization, TextSource, ROOM_KIND,
@@ -282,6 +282,52 @@ fn the_listed_hook_opts_in_and_an_opt_out_beats_a_submission() {
         excluded(evaluate(&sk.verifying_key(), &st, true)).0,
         Exclusion::NotListed
     );
+}
+
+#[test]
+fn only_a_private_mode_or_a_listed_false_is_the_owner_withdrawing() {
+    let sk = key();
+    let vk = sk.verifying_key();
+    let room = |mode: Pm, listed: Option<bool>| {
+        let mut c = cfg(1, mode, public_text("Room"), None);
+        c.public_admission = listed.map(|listed| Policy { listed });
+        signed_state(&sk, c)
+    };
+    assert!(owner_withdrew(&vk, &room(Pm::Private, None)));
+    assert!(owner_withdrew(&vk, &room(Pm::Public, Some(false))));
+    assert!(!owner_withdrew(&vk, &room(Pm::Public, Some(true))));
+    // These delist an opt-in room, but a format change would look the same.
+    assert!(!owner_withdrew(&vk, &room(Pm::Public, None)));
+    assert!(!owner_withdrew(&vk, &room(Pm::Hidden, Some(false))));
+    // Not signed by this owner.
+    let other = key().verifying_key();
+    assert!(!owner_withdrew(&other, &room(Pm::Private, None)));
+}
+
+#[test]
+fn a_policy_without_a_listed_field_delists_but_is_not_the_owner_withdrawing() {
+    // What every listed room would look like if River renamed the field.
+    let sk = key();
+    let mut c =
+        ciborium::Value::serialized(&cfg(1, Pm::Public, public_text("Room"), None)).unwrap();
+    let text = |s: &str| ciborium::Value::Text(s.into());
+    c.as_map_mut().unwrap().push((
+        text("public_admission"),
+        ciborium::Value::Map(vec![(text("discoverable"), ciborium::Value::Bool(true))]),
+    ));
+    let mut signed = Vec::new();
+    ciborium::ser::into_writer(&c, &mut signed).unwrap();
+    let signature = ciborium::Value::serialized(&sk.sign(&signed)).unwrap();
+    let auth = ciborium::Value::Map(vec![
+        (text("configuration"), c),
+        (text("signature"), signature),
+    ]);
+    let mut st = Vec::new();
+    let state = ciborium::Value::Map(vec![(text("configuration"), auth)]);
+    ciborium::ser::into_writer(&state, &mut st).unwrap();
+    let vk = sk.verifying_key();
+    assert_eq!(excluded(evaluate(&vk, &st, true)).0, Exclusion::NotListed);
+    assert!(!owner_withdrew(&vk, &st));
 }
 
 #[test]
@@ -1441,6 +1487,7 @@ mod golden {
             excluded(evaluate(&vk, &unhex(LISTED_FALSE), true)).0,
             Exclusion::NotListed
         );
+        assert!(owner_withdrew(&vk, &unhex(LISTED_FALSE)));
     }
 
     #[test]

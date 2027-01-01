@@ -106,7 +106,7 @@ pub struct Display {
 #[derive(Deserialize, Clone, Debug)]
 struct PolicyView {
     #[serde(default)]
-    listed: bool,
+    listed: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -130,8 +130,11 @@ pub struct RoomConfig {
     ///
     /// HOOK for river#974. `None` means the configuration carries no policy
     /// (every room today); callers must then fall back to an explicit curator or
-    /// owner submission. `Some(false)` is an explicit opt-out and always wins.
+    /// owner submission. `Some(false)` is an opt-out and always wins. A policy
+    /// without a `listed` field reads as `Some(false)` too, to fail closed.
     pub listed: Option<bool>,
+    /// The policy really says `listed == false`, rather than lacking the field.
+    pub opted_out: bool,
 }
 
 impl RoomConfig {
@@ -154,11 +157,13 @@ impl RoomConfig {
             .configuration
             .deserialized()
             .map_err(|e| ViewError::SignedButUnreadable(e.to_string()))?;
+        let listed = cfg.public_admission.map(|p| p.listed);
         Ok(RoomConfig {
             configuration_version: cfg.configuration_version,
             privacy: cfg.privacy_mode,
             display: cfg.display,
-            listed: cfg.public_admission.map(|p| p.listed),
+            listed: listed.map(|l| l.unwrap_or(false)),
+            opted_out: listed == Some(Some(false)),
         })
     }
 }

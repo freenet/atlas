@@ -1329,7 +1329,7 @@ fn atlasctl_remove_and_verify(
 
 pub(crate) struct RoomRefreshOutcome {
     pub(crate) stdout: String,
-    pub(crate) partial_read_failures: bool,
+    pub(crate) partial: bool,
     pub(crate) stderr: String,
 }
 
@@ -1338,8 +1338,9 @@ pub(crate) struct RoomRefreshOutcome {
 /// updated or delisted on schedule.
 ///
 /// Exit code 3 means the sweep completed and published valid updates, but some
-/// (not all) individual rooms failed to read; callers advance `last_refresh_at`
-/// so one dead room does not defeat `--room-monitor-interval`.
+/// (not all) individual rooms failed to read, or too many doubtful delistings
+/// were held back for a curator; stderr says which. Callers advance
+/// `last_refresh_at` so one dead room does not defeat `--room-monitor-interval`.
 pub(crate) fn run_room_refresh(cli: &Cli) -> Result<RoomRefreshOutcome> {
     let mut cmd = Command::new(&cli.atlasctl);
     cmd.args(["--node", &cli.node]);
@@ -1355,14 +1356,14 @@ pub(crate) fn run_room_refresh(cli: &Cli) -> Result<RoomRefreshOutcome> {
     if out.status.success() {
         return Ok(RoomRefreshOutcome {
             stdout,
-            partial_read_failures: false,
+            partial: false,
             stderr,
         });
     }
     if out.status.code() == Some(3) {
         return Ok(RoomRefreshOutcome {
             stdout,
-            partial_read_failures: true,
+            partial: true,
             stderr,
         });
     }
@@ -1389,10 +1390,10 @@ pub(crate) fn record_room_refresh_result(
                     eprintln!("room-refresh: {}", redact_secrets(line));
                 }
             }
-            if outcome.partial_read_failures {
+            if outcome.partial {
                 let err_trimmed = outcome.stderr.trim();
                 if err_trimmed.is_empty() {
-                    eprintln!("warn: room-refresh completed with partial per-room read failures");
+                    eprintln!("warn: room-refresh completed only in part");
                 } else {
                     for line in err_trimmed.lines() {
                         eprintln!("warn: room-refresh: {}", redact_secrets(line));
@@ -5178,14 +5179,14 @@ exit 1
 
         fs::write(&mode_file, "partial").unwrap();
         let r_partial = run_room_refresh(&cli).unwrap();
-        assert!(r_partial.partial_read_failures);
+        assert!(r_partial.partial);
         record_room_refresh_result(&mut rm, 2_000, Ok(r_partial));
         assert_eq!(rm.last_refresh_at, Some(2_000));
         assert!(!rm.refresh_due(2_500, 3_600));
 
         fs::write(&mode_file, "ok").unwrap();
         let r_ok = run_room_refresh(&cli).unwrap();
-        assert!(!r_ok.partial_read_failures);
+        assert!(!r_ok.partial);
         record_room_refresh_result(&mut rm, 6_000, Ok(r_ok));
         assert_eq!(rm.last_refresh_at, Some(6_000));
 
