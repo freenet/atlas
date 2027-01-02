@@ -4,7 +4,7 @@
 //! browse + client-side search + Open. No identity, no writes, no delegate.
 
 #[cfg(target_arch = "wasm32")]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use atlas_activity::{Activity, EXT_ACTIVITY};
 #[cfg(test)]
@@ -17,6 +17,8 @@ use freenet_stdlib::client_api::{
 };
 #[cfg(target_arch = "wasm32")]
 use freenet_stdlib::prelude::ContractInstanceId;
+#[cfg(target_arch = "wasm32")]
+use gloo_timers::callback::Timeout;
 // Not gated to wasm32: used by `set_shell_title`, which compiles on native too.
 use wasm_bindgen::JsValue;
 #[cfg(target_arch = "wasm32")]
@@ -77,6 +79,11 @@ static STATUS: GlobalSignal<String> = Signal::global(|| "connecting…".to_strin
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static API: RefCell<Option<WebApi>> = const { RefCell::new(None) };
+    /// Connections lost in a row since the index last arrived.
+    static LOST: Cell<u32> = const { Cell::new(0) };
+    /// The one pending retry: a repeated index request while connected, or the
+    /// next `connect` while not. Storing a new one cancels the old one.
+    static RETRY: RefCell<Option<Timeout>> = const { RefCell::new(None) };
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -405,6 +412,53 @@ fn set_shell_title(title: &str) {
     let _ = target.post_message(&JsValue::from(msg), "*");
 }
 
+/// Whether an error from `WebApi` means the socket is gone. It reports a closed
+/// socket as an error whose `source` is "close", exactly once per socket, also
+/// when the connection never opened. Every other error either leaves the socket
+/// usable or comes with that one, so reacting to more would reconnect twice.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn is_socket_close(source: Option<&str>) -> bool {
+    source == Some("close")
+}
+
+/// How long to wait before reconnecting after `lost` connections in a row
+/// (1 for the first): 2 s, doubling up to half a minute.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn reconnect_delay_ms(lost: u32) -> u32 {
+    2_000u32
+        .saturating_mul(2u32.saturating_pow(lost.saturating_sub(1)))
+        .min(30_000)
+}
+
+/// What to tell the visitor while reconnecting. A node that is merely restarting
+/// is back within the first few attempts; after that, a reload may be needed.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn reconnect_status(lost: u32) -> &'static str {
+    if lost < 5 {
+        "Connection lost. Reconnecting…"
+    } else {
+        "Still trying to reconnect. If this does not clear, reload the page."
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn retry_after(ms: u32, f: fn()) {
+    RETRY.with(|r| *r.borrow_mut() = Some(Timeout::new(ms, f)));
+}
+
+/// Reconnect after a while, keeping the entries already on screen.
+///
+/// A restarted node no longer knows this page's auth token and closes the new
+/// socket. The gateway's shell page sees that and reloads the page with a fresh
+/// token, but only once the app has opened a socket again.
+#[cfg(target_arch = "wasm32")]
+fn connection_lost() {
+    let lost = LOST.get().saturating_add(1);
+    LOST.set(lost);
+    *STATUS.write() = reconnect_status(lost).to_string();
+    retry_after(reconnect_delay_ms(lost), connect);
+}
+
 #[cfg(target_arch = "wasm32")]
 fn connect() {
     let url = match ws_url() {
@@ -426,6 +480,9 @@ fn connect() {
                     Ok(st) => {
                         *STATE.write() = Some(st);
                         *STATUS.write() = "ready".to_string();
+                        // Here and not when the socket opens: a node that accepts
+                        // the socket and then drops it must not be retried every 2 s.
+                        LOST.set(0);
                     }
                     Err(e) => *STATUS.write() = format!("decode error: {e}"),
                 }
@@ -437,15 +494,21 @@ fn connect() {
                 // The index may not be hosted on a reachable peer yet (cross-node
                 // propagation). Retry rather than hang on "Loading…".
                 *STATUS.write() = "looking for the index…".to_string();
-                gloo_timers::callback::Timeout::new(4000, || spawn_local(request_index())).forget();
+                retry_after(4000, || spawn_local(request_index()));
             }
             Ok(_) => {}
             Err(e) => {
                 *STATUS.write() = format!("error: {e}");
-                gloo_timers::callback::Timeout::new(5000, || spawn_local(request_index())).forget();
+                retry_after(5000, || spawn_local(request_index()));
             }
         },
-        |_e: Error| {},
+        |e: Error| {
+            if let Error::ConnectionError(e) = e {
+                if is_socket_close(e.get("source").and_then(|s| s.as_str())) {
+                    connection_lost();
+                }
+            }
+        },
         || {
             *STATUS.write() = "connected".to_string();
             spawn_local(request_index());
@@ -471,6 +534,8 @@ async fn request_index() {
     });
     let api = API.with(|a| a.borrow_mut().take());
     if let Some(mut api) = api {
+        // A failed send needs no handling here: it means the socket is closing,
+        // and its close reconnects and asks again.
         let _ = api.send(req).await;
         API.with(|a| *a.borrow_mut() = Some(api));
     }
@@ -629,9 +694,10 @@ fn matches_query(e: &IndexEntry, q: &str) -> bool {
 
 // Native-only: everything above this point that touches `web_sys` needs the
 // `wasm32` target to compile at all, so these run against the pure functions
-// only (`matches_query`, `kind_label`, `browsable`, `passes_safe_search`,
-// `has_adult_sections`), via `cargo test -p atlas-ui` on the host target. There
-// is no test harness in this crate for the rendered component tree itself.
+// only (`is_socket_close`, `reconnect_delay_ms`, `matches_query`, `kind_label`,
+// `browsable`, `passes_safe_search`, `has_adult_sections`), via
+// `cargo test -p atlas-ui` on the host target. There is no test harness in this
+// crate for the rendered component tree or for the connection itself.
 //
 // `load_safe_search` / `store_safe_search` are NOT covered here: they reach
 // `web_sys::window()`, whose non-wasm stub panics, so they can only be exercised
@@ -640,6 +706,33 @@ fn matches_query(e: &IndexEntry, q: &str) -> bool {
 mod tests {
     use super::*;
     use atlas_common::{Audience, Classification, Verification, Volatility};
+
+    #[test]
+    fn only_a_closed_socket_reconnects() {
+        assert!(is_socket_close(Some("close")));
+        // `onerror` fires just before `onclose`.
+        assert!(!is_socket_close(Some("exec error")));
+        assert!(!is_socket_close(Some("host response deserialization")));
+        // A failed send has an `origin` and no `source`.
+        assert!(!is_socket_close(None));
+    }
+
+    #[test]
+    fn reconnect_delay_doubles_up_to_half_a_minute() {
+        let delays: Vec<u32> = (1..=7).map(reconnect_delay_ms).collect();
+        assert_eq!(
+            delays,
+            [2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]
+        );
+        assert_eq!(reconnect_delay_ms(u32::MAX), 30_000);
+    }
+
+    #[test]
+    fn reload_is_suggested_only_after_several_lost_connections() {
+        assert!(!reconnect_status(1).contains("reload"));
+        assert!(!reconnect_status(4).contains("reload"));
+        assert!(reconnect_status(5).contains("reload"));
+    }
 
     fn entry(title: &str, snippet: &str, tags: &[&str]) -> IndexEntry {
         IndexEntry {
